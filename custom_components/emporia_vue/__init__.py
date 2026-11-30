@@ -121,9 +121,40 @@ async def _async_discover_devices(
                 err,
             )
             devices = []
+        if devices:
+            await _async_attach_device_status(vue, loop, devices)
     if not devices:
         devices = await loop.run_in_executor(None, vue.get_devices)
     return devices
+
+
+async def _async_attach_device_status(
+    vue: PyEmVue, loop: asyncio.AbstractEventLoop, devices: list[VueDevice]
+) -> None:
+    """Attach outlet/EVSE objects that V1 discovery leaves empty.
+
+    pyemvue 0.19.0's get_devices_v1 returns smart plugs (SSO001) with
+    outlet=None, while legacy get_devices fills it in. Without it the switch
+    platform skips the plugs and the device-status coordinator is not created
+    when there is no charger. get_devices_status returns the same objects
+    the legacy path attaches.
+    """
+    if not hasattr(vue, "get_devices_status"):
+        return
+    try:
+        outlets, chargers = await loop.run_in_executor(None, vue.get_devices_status)
+    except Exception as err:  # noqa: BLE001
+        _LOGGER.warning("Could not fetch device status after V1 discovery: %s", err)
+        return
+    by_gid = {device.device_gid: device for device in devices}
+    for outlet in outlets or []:
+        device = by_gid.get(outlet.device_gid)
+        if device is not None and not getattr(device, "outlet", None):
+            device.outlet = outlet
+    for charger in chargers or []:
+        device = by_gid.get(charger.device_gid)
+        if device is not None and not getattr(device, "evse", None):
+            device.evse = charger
 
 
 def _merge_discovered_devices(
