@@ -766,6 +766,9 @@ async def test_prune_preserves_devices_with_entity_customizations(
             f"sensor.emporia_vue.6001.{ch_num}.1MIN",
             config_entry=entry,
             device_id=dev.id,
+            # HA 2026.10+ rejects an entity-level area on an entity without a
+            # name of its own, so give the entities an integration name.
+            original_name="Power",
         )
         ent_reg.async_update_entity(ent.entity_id, **ent_kwargs)
 
