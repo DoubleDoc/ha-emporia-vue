@@ -1,3 +1,13 @@
+> [!NOTE]
+> **DoubleDoc build.** This fork is [magico13/ha-emporia-vue](https://github.com/magico13/ha-emporia-vue)
+> with [wirecuttr](https://github.com/wirecuttr)'s 12-part stack (upstream PRs #476 to #485, #488 and #489:
+> V1 device discovery, device hierarchy, split-phase voltage and merged circuits, location attributes,
+> V1 EVSE controls and session telemetry, excess solar, SSE push updates, circuit name sync) rebased onto
+> the latest upstream release, with `pyemvue` pinned to 0.19.0 (the stack's `>=0.18.9` would leave an
+> existing 0.18.9 install in place and silently fall back to the legacy API). Releases are tagged
+> `v<upstream version>-dd.<n>`. All credit for the integration goes to magico13 and for the stack to wirecuttr;
+> it is kept for personal use until upstream merges the stack.
+
 # emporia_vue Home Assistant Integration
 
 Reads data from the Emporia Vue energy monitor. Creates a sensor for each device channel showing average usage over each minute.
