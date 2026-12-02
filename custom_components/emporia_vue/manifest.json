@@ -10,5 +10,5 @@
   "issue_tracker": "https://github.com/DoubleDoc/ha-emporia-vue/issues",
   "requirements": ["pyemvue==0.19.0", "boto3>=1.37.1,<1.44.0"],
   "single_config_entry": true,
-  "version": "0.13.1-dd.2"
+  "version": "0.13.1-dd.3"
 }
