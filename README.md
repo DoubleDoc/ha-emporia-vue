@@ -1,3 +1,13 @@
+> [!NOTE]
+> **DoubleDoc build.** This fork is current [magico13/ha-emporia-vue](https://github.com/magico13/ha-emporia-vue)
+> `master` (which now includes [wirecuttr](https://github.com/wirecuttr)'s V1 stack and #500) plus two changes
+> being tested before they are offered upstream: power/energy sensors for channels that appear after setup,
+> weirded's upstream PR #499 (no 0.0 W entities for channels that have never reported) rebased onto `master`
+> (both offered as upstream PR #501), and CT ports that start reporting after setup being picked up without a reload.
+> `pyemvue` is pinned to 0.19.2. Releases are tagged `v<upstream version>-dd.<n>`. All credit for the
+> integration goes to magico13, for the stack to wirecuttr and for #499 to weirded; the fork is kept for
+> personal use until upstream releases these.
+
 # emporia_vue Home Assistant Integration
 
 Reads data from the Emporia Vue energy monitor. Creates a sensor for each device channel showing average usage over each minute.
