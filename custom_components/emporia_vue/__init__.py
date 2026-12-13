@@ -2346,19 +2346,6 @@ def apply_api_update_debounce(
                     updated_usage,
                 )
                 updated["usage"] = bounded_usage
-        elif existing.get("reset") == reset_datetime and updated_usage < existing_usage:
-            # Same day/month: the API total can lag the minute-integrated value (it
-            # trails by a minute or two, and stays frozen while a device is offline).
-            # Lowering a period total makes Home Assistant record negative energy, so
-            # keep the higher value until the API catches up.
-            _LOGGER.debug(
-                "Keeping %s total for %s at %.6f instead of lower API value %.6f",
-                scale_name,
-                identifier,
-                existing_usage,
-                updated_usage,
-            )
-            updated["usage"] = existing_usage
 
 
 def should_integrate_sample(data: dict[str, Any]) -> bool:

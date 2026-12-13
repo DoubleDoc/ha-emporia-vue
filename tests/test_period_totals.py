@@ -1,4 +1,4 @@
-"""Day/month totals must not drop mid-period or grow from substituted minute values."""
+"""Day/month totals must not grow from substituted minute values; the API stays the source of truth."""
 
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -16,15 +16,15 @@ def _entry(usage: float, when: datetime, reset: datetime = MIDNIGHT) -> dict:
     return {"usage": usage, "reset": reset, "timestamp": when}
 
 
-def test_lower_api_total_mid_day_keeps_integrated_value() -> None:
-    """A lagging or frozen API total does not lower the day total (2026-12-02 outage)."""
+def test_lower_api_total_mid_day_is_taken() -> None:
+    """Outside the reset debounce window the API total is used even when lower."""
     when = MIDNIGHT + timedelta(hours=15, minutes=11)
     existing = {"255396-1,2,3-1D": _entry(71.342, when - timedelta(minutes=1))}
     updated = {"255396-1,2,3-1D": _entry(68.116, when)}
 
     apply_api_update_debounce(updated, existing, "day")
 
-    assert updated["255396-1,2,3-1D"]["usage"] == 71.342
+    assert updated["255396-1,2,3-1D"]["usage"] == 68.116
 
 
 def test_higher_api_total_mid_day_is_taken() -> None:
