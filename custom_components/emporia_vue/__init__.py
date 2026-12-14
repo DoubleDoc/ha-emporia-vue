@@ -122,11 +122,6 @@ SILENT_AT_START: set[str] = set()
 # Day/month channel identifiers whose energy sensor already exists in the entity
 # registry: kept (showing the restored value) when Emporia's data has no value.
 KNOWN_ENERGY_IDS: set[str] = set()
-# Virtual channels for which Emporia sends day/month energy but, on accounts without
-# solar, no per-minute value. A minute power sensor left over for one of them is
-# removed at startup if Emporia has no minute value for it (it is created again if
-# Emporia starts sending one); their energy sensors stay.
-NO_MINUTE_DATA_CHANNELS = ("MainsFromGrid", "MainsToGrid")
 
 TOLERATED_UPDATE_FAILURES = 2
 
@@ -669,26 +664,6 @@ def keep_known_power_channels(
             )
 
 
-def remove_minute_power_without_data(
-    hass: HomeAssistant, entry: ConfigEntry, minute_data: dict[str, Any] | None
-) -> None:
-    """Remove leftover minute power sensors of grid channels with no minute value."""
-    registry = er.async_get(hass)
-    prefix = "sensor.emporia_vue.instant."
-    for entity in er.async_entries_for_config_entry(registry, entry.entry_id):
-        uid = entity.unique_id
-        if not uid.startswith(prefix) or uid.rsplit("-", 1)[-1] not in NO_MINUTE_DATA_CHANNELS:
-            continue
-        reading = (minute_data or {}).get(f"{uid[len(prefix):]}-{Scale.MINUTE.value}")
-        if reading is None or reading.get("usage") is None:
-            _LOGGER.info(
-                "Removing %s: Emporia sends no per-minute value for this channel "
-                "(its energy sensors stay)",
-                entity.entity_id,
-            )
-            registry.async_remove(entity.entity_id)
-
-
 def apply_device_connectivity(items: list[dict[str, Any]] | None) -> bool:
     """Record Emporia's connected flag for known devices. Returns True on a change."""
     changed = False
@@ -1126,7 +1101,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 update_interval=timedelta(minutes=1),
             )
             await coordinator_1min.async_config_entry_first_refresh()
-            remove_minute_power_without_data(hass, entry, coordinator_1min.data)
             _LOGGER.debug("1min Update data: %s", coordinator_1min.data)
         coordinator_1mon = None
         if ENABLE_1MON not in entry_data or entry_data[ENABLE_1MON]:

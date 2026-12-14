@@ -27,10 +27,8 @@ minute value for them (PyEmVue's `get_chart_usage` also notes the special mains 
 not populated). Since upstream's change "Do not create 0.0 W entities for channels that have
 never reported", no minute power sensor is created for them unless Emporia sends a number.
 Installations from before that change can still have a leftover minute power sensor, which
-showed a constant 0.0 W and, from 0.13.1-dd.90, "unavailable". From 0.13.1-dd.93 such a
-leftover sensor is removed at startup when Emporia has no minute value for it; it is created
-again if Emporia starts sending one (for example on a solar account). Their energy sensors are
-not affected.
+showed a constant 0.0 W and, from 0.13.1-dd.90, "unavailable". The integration does not remove
+it; delete it in Home Assistant if it is not wanted. Their energy sensors are not affected.
 
 ## Merged circuits
 

@@ -7,9 +7,8 @@
 > unavailable when Emporia's live data has no reading for the channel for two consecutive minutes (the first
 > minute keeps the last reading; the first new reading brings it back), at once while Emporia reports the device
 > not connected, and kept (unavailable) across a restart while a CT is out. Mains voltages are unavailable while
-> the device is not connected. Energy sensors keep their value across a restart while Emporia has none. Leftover
-> minute power sensors for `MainsFromGrid`/`MainsToGrid` with no minute value are removed
-> (`docs/virtual-circuits-and-excess-solar.md`). See
+> the device is not connected. Energy sensors keep their value across a restart while Emporia has none. Notes on virtual
+> circuits and excess-solar switches: `docs/virtual-circuits-and-excess-solar.md`. See
 > [docs/ct-removal-observations-2026-12-13.md](docs/ct-removal-observations-2026-12-13.md).
 > `pyemvue` is pinned to 0.19.2. Releases are tagged `v<upstream version>-dd.<n>`. All credit for the
 > integration goes to magico13, for the stack to wirecuttr and for #499 to weirded; the fork is kept for
