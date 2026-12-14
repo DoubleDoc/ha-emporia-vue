@@ -145,6 +145,43 @@ Limits:
 In 69 minutes of once-a-minute recording (10:00–11:09 PM, about 60 channels), every port that
 left the live data had a known cause (one of these pulls or blocks).
 
+## Emporia's device status stream
+
+Recorded 10:39 PM–12:16 AM (2026-12-13/14) with a separate logger on the same account.
+
+- Address: `https://api.emporiaenergy.com/v1/customers/stream?event_types=DEVICE_STATUS`,
+  server-sent events, with the account's login. `event_types` is required (without it: 400), and
+  DEVICE_STATUS is the only value accepted (22 other names were rejected).
+- Heartbeats about every 19 seconds (310 in about 97 minutes).
+- The integration (through pyemvue's `EmporiaStreamClient`) already keeps this stream open; while
+  it is connected the integration polls device status every 10 minutes instead of every minute
+  (unless an EV charger needs per-minute session data).
+
+Two event kinds:
+
+| Event | When | Seen |
+|---|---|---|
+| `DEVICE_STATUS.COMPLETE` | full snapshot of every device: on connecting, then occasionally | 3 |
+| `DEVICE_STATUS.DELTA` | only what changed | 4 |
+
+Sections in each event:
+
+| Section | This account | Fields |
+|---|---|---|
+| `devices_connected` | 6 devices: 3 Vues, 2 smart plugs, 1 EV charger | `device_gid`, `device_id`, `connected`, `offline_since` |
+| `monitors` | the 3 Vues | the same 4 fields |
+| `outlets` | the 2 plugs | the same, plus `outlet_on`, `load_gid`, schedules and energy-management overrides |
+| `evses` | the EV charger | the same, plus `charger_status`, `charging_rate`, `max_charging_rate`, `temperature_derated`, schedules |
+| `appliances`, `batteries`, `thermostats`, `vehicles` | empty | — |
+| `command_acknowledged` | null | confirms commands (e.g. plug on/off) |
+
+Not in it: usage, power, energy, voltage, or anything per port (no CT state, no `has_data`). It
+can report that a whole device is offline (used from 0.13.1-dd.91), not that one CT was pulled.
+
+Not recorded: how soon a DELTA arrives after a device goes offline. In the 1:10 AM S.Panel block,
+Home Assistant (dd.91) made the power sensors unavailable 12 seconds before a once-every-30-seconds
+status poll saw `connected` false, which suggests the stream reported it first.
+
 ## The integration author's notes on the same behaviour (2020–2026)
 
 Summarised from magico13's comments on the issue trackers of ha-emporia-vue and PyEmVue. He has
