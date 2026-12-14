@@ -129,6 +129,26 @@ Limits:
 In 69 minutes of once-a-minute recording (10:00–11:09 PM, about 60 channels), every port that
 left the live data had a known cause (one of these pulls or blocks).
 
+## The integration author's notes on the same behaviour (2020–2026)
+
+Summarised from magico13's comments on the issue trackers of ha-emporia-vue and PyEmVue. He has
+years of reports from many installations; these tests are one evening on one.
+
+| Topic | Summary of his notes | Where |
+|---|---|---|
+| Live data is unreliable | The live data endpoint is "unstable"; it can report zero or offline while the history graphs are right. | [#219](https://github.com/magico13/ha-emporia-vue/issues/219), [#137](https://github.com/magico13/ha-emporia-vue/issues/137) |
+| The backend catches up later | Readings appear to be queued; live queries can return None or 0 until the backend catches up, and history fills in later. Emporia can usually still ingest data while the API is down. | [PyEmVue #39](https://github.com/magico13/PyEmVue/issues/39), [#432](https://github.com/magico13/ha-emporia-vue/issues/432) |
+| App views differ by time scale | During API trouble the app showed devices offline at second and minute scale but fine at hour and longer. | [#111](https://github.com/magico13/ha-emporia-vue/issues/111) |
+| The fair comparison | The app's home page at 1-minute scale, time "now", is what the integration sees. | [#219](https://github.com/magico13/ha-emporia-vue/issues/219), [#261](https://github.com/magico13/ha-emporia-vue/issues/261) |
+| Loose CTs | Loose or pinched CT connections stop individual channels reporting; reseating the plug is the fix. | [#209](https://github.com/magico13/ha-emporia-vue/issues/209), [#261](https://github.com/magico13/ha-emporia-vue/issues/261) |
+| Nulls and zeros | The first None is replaced with the previous value and a second is kept, since the device might be offline. Ignoring zeros is not viable (a dryer is often zero). | [PyEmVue #39](https://github.com/magico13/PyEmVue/issues/39), [#137](https://github.com/magico13/ha-emporia-vue/issues/137) |
+| Missing at setup | A channel that reports None or is missing at setup gets no entity; he wanted entities added dynamically. | [#237](https://github.com/magico13/ha-emporia-vue/issues/237), [#68](https://github.com/magico13/ha-emporia-vue/issues/68) |
+| Offline device vs API omission | From one usage call the integration can't tell a device that is offline from the API temporarily omitting it; he planned to use the device status call for that. | [#261](https://github.com/magico13/ha-emporia-vue/issues/261) |
+| Stale values in totals | The live API sometimes returns old data, which Home Assistant keeps while Emporia's own database is right; past Home Assistant data can't be corrected by the integration. | [#358](https://github.com/magico13/ha-emporia-vue/issues/358), [#432](https://github.com/magico13/ha-emporia-vue/issues/432), [#189](https://github.com/magico13/ha-emporia-vue/issues/189) |
+
+Not found in his comments: anything on `has_data`, on the DEVICE_STATUS stream, or on how soon a
+pulled CT disappears.
+
 ## Recommended logic for making a port's power unavailable (proposal, not built)
 
 Make a port's power sensor unavailable in the first minute Emporia's minute data leaves the port
