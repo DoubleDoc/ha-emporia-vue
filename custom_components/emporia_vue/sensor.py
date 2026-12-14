@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from homeassistant.components.sensor import (
+    RestoreSensor,
     SensorDeviceClass,
     SensorEntity,
     SensorStateClass,
@@ -207,7 +208,7 @@ async def async_setup_entry(
 
 
 class CurrentVuePowerSensor(
-    EmporiaLocationEntityMixin, CoordinatorEntity, SensorEntity
+    EmporiaLocationEntityMixin, CoordinatorEntity, RestoreSensor
 ):  # type: ignore
     """Representation of a Vue Sensor's current power."""
 
@@ -242,6 +243,8 @@ class CurrentVuePowerSensor(
             )
         self._channel: VueDeviceChannel = final_channel
         self._iskwh = self.scale_is_energy()
+        self._restored_value: float | None = None
+        self._restored_reset: datetime | None = None
 
         self._attr_has_entity_name = True
         if self._iskwh:
@@ -335,6 +338,22 @@ class CurrentVuePowerSensor(
             return False
         return not (data and data.get("no_reading"))
 
+    async def async_added_to_hass(self) -> None:
+        """Remember an energy sensor's value from before the restart."""
+        await super().async_added_to_hass()
+        if not self._iskwh:
+            return
+        last_data = await self.async_get_last_sensor_data()
+        last_state = await self.async_get_last_state()
+        if last_data is None or last_state is None:
+            return
+        try:
+            self._restored_value = float(last_data.native_value)
+        except (TypeError, ValueError):
+            return
+        reset = last_state.attributes.get("last_reset")
+        self._restored_reset = dt_util.parse_datetime(reset) if reset else None
+
     @property
     def last_reset(self) -> datetime | None:
         """Reset time of the daily/monthly sensor. Midnight local time."""
@@ -346,8 +365,22 @@ class CurrentVuePowerSensor(
     def native_value(self) -> float | None:
         """Return the state of the sensor."""
         if self.coordinator.data and self._id in self.coordinator.data:
-            usage = self.coordinator.data[self._id]["usage"]
-            return self.scale_usage(usage) if usage is not None else None
+            data = self.coordinator.data[self._id]
+            usage = data["usage"]
+            if usage is not None:
+                return self.scale_usage(usage)
+            # No value from Emporia: an energy sensor shows its value from before the
+            # restart, but only within the same day/month period.
+            reset = data.get("reset")
+            if (
+                self._iskwh
+                and self._restored_value is not None
+                and reset is not None
+                and self._restored_reset is not None
+                and self._restored_reset == reset
+            ):
+                return self._restored_value
+            return None
         return None
 
     @property
@@ -456,6 +489,14 @@ class CurrentVueVoltageSensor(
             if self._device.manufacturer_id
             else None,
         )
+
+    @property
+    def available(self) -> bool:
+        """Voltage is unavailable while Emporia reports the device not connected."""
+        if not super().available:
+            return False
+        data = self.coordinator.data.get(self._id) if self.coordinator.data else None
+        return not (data and data.get("device_gid") in DEVICES_DISCONNECTED)
 
     @property
     def native_value(self) -> float | None:

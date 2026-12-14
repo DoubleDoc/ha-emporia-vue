@@ -119,6 +119,9 @@ DEVICES_DISCONNECTED: set[int] = set()
 # Minute channel identifiers whose power sensor existed before this start but which
 # had no reading at setup: their power sensor is created and starts unavailable.
 SILENT_AT_START: set[str] = set()
+# Day/month channel identifiers whose energy sensor already exists in the entity
+# registry: kept (showing the restored value) when Emporia's data has no value.
+KNOWN_ENERGY_IDS: set[str] = set()
 
 TOLERATED_UPDATE_FAILURES = 2
 
@@ -631,11 +634,20 @@ def keep_known_power_channels(
     unused legs) are left alone, so no dummy entities are created.
     """
     prefix = "sensor.emporia_vue.instant."
-    known: set[str] = {
-        entity.unique_id[len(prefix):]
+    registry_ids = [
+        entity.unique_id
         for entity in er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id)
-        if entity.unique_id.startswith(prefix)
+    ]
+    known: set[str] = {
+        uid[len(prefix):] for uid in registry_ids if uid.startswith(prefix)
     }
+    for scale in (Scale.DAY.value, Scale.MONTH.value):
+        energy_prefix = f"sensor.emporia_vue.{scale}."
+        KNOWN_ENERGY_IDS.update(
+            f"{uid[len(energy_prefix):]}-{scale}"
+            for uid in registry_ids
+            if uid.startswith(energy_prefix)
+        )
     for device in device_info_map.values():
         for channel in device.channels or []:
             if channel.has_data is not False or channel.channel_num == "1,2,3":
@@ -834,6 +846,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     MINUTES_WITHOUT_READING.clear()
     DEVICES_DISCONNECTED.clear()
     SILENT_AT_START.clear()
+    KNOWN_ENERGY_IDS.clear()
     global LAST_HAS_DATA_REFRESH
     LAST_HAS_DATA_REFRESH = datetime.now(UTC)
 
@@ -2230,6 +2243,14 @@ async def parse_flattened_usage_data(
                     # (usage stays None and is never integrated) so the voltage
                     # sensors still get their reading.
                     if (
+                        scale in (Scale.DAY.value, Scale.MONTH.value)
+                        and identifier in KNOWN_ENERGY_IDS
+                    ):
+                        # An existing energy sensor with no value from Emporia (e.g. a
+                        # CT out since before a restart): keep it; it shows its
+                        # restored value for the same period until Emporia sends one.
+                        pass
+                    elif (
                         channel_num not in SPLIT_PHASE_MAINS_CHANNELS
                         or channel_voltage is None
                     ):

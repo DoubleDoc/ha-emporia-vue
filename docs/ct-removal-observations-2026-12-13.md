@@ -224,5 +224,20 @@ Added in 0.13.1-dd.91:
   unavailable at 12:51:19 AM, about 6½ minutes after the pull, one minute after leaving the live
   minute data; both came back with their first reading, under their old entity IDs, about 2
   minutes after being plugged in.
+- Tested with 0.13.1-dd.91 on 2026-12-14: the S.Panel Vue 3 was blocked on the network at
+  1:10:14 AM; all 18 of its power sensors went unavailable at 1:11:47 AM (1 min 33 s), while
+  Emporia was still sending flat-filled values. Unblocked at 1:16:33 AM: Emporia reported it
+  connected at 1:17:07 AM and all 18 power sensors had values again at 1:17:30 AM (57 s). Its two
+  mains voltages kept flat-filled values, then "unknown", during the block.
+
+Added in 0.13.1-dd.92:
+
+- Mains voltage sensors are unavailable while Emporia reports their device not connected.
+- Energy sensors (today, this month) that already exist keep their value across a restart while
+  Emporia's data has none for them, showing the value Home Assistant stored before the restart
+  only if it is from the same day or month period. Seen with 0.13.1-dd.91: after the 1:07 AM
+  restart the Oven (`has_data` false, missing from Emporia's day data) had Energy Today
+  "unavailable". The value is restored only from a restart after dd.92 is installed (Home
+  Assistant must have stored it first).
 
 Caveats: one installation, one evening, four pulls, two plug-ins, two device blocks. Not a rule.

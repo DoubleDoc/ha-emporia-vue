@@ -709,3 +709,64 @@ async def test_an_empty_port_with_no_power_sensor_still_gets_nothing(hass: HomeA
         await hass.async_block_till_done(wait_background_tasks=True)
     assert hass.states.get("sensor.empty_power_minute_average") is None
     assert not emporia.SILENT_AT_START
+
+
+async def test_energy_today_keeps_its_value_across_a_restart_while_emporia_has_none(
+    hass: HomeAssistant,
+):
+    from homeassistant.core import State
+    from pytest_homeassistant_custom_component.common import (
+        mock_restore_cache_with_extra_data,
+    )
+
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={
+            CONF_EMAIL: "user@example.com",
+            CONF_PASSWORD: "pw",
+            ENABLE_1M: True,
+            ENABLE_1D: True,
+            ENABLE_1MON: False,
+        },
+    )
+    entry.add_to_hass(hass)
+    emporia.LAST_DAY_UPDATE = None
+    emporia.LAST_MONTH_UPDATE = None
+    vue = fake_vue()
+    port = VueDeviceChannel(gid=1, name="Spare", channelNum="7")
+    port.has_data = True
+    vue.get_devices.return_value[0].channels.append(port)
+    usage = vue.get_device_list_usage.return_value[1]
+    usage.channels["7"] = VueDeviceChannelUsage(
+        gid=1, usage=0.025, channelNum="7", name="Spare", timestamp=NOW
+    )
+    energy = "sensor.spare_energy_today"
+    with patch_login(), patch_no_stream(), patch.object(emporia, "PyEmVue", return_value=vue):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done(wait_background_tasks=True)
+        before = hass.states.get(energy)
+        assert float(before.state) == 0.025
+        reset = before.attributes["last_reset"]
+        assert await hass.config_entries.async_unload(entry.entry_id)
+        await hass.async_block_till_done()
+
+        # Restart with the CT out: Emporia flags it has_data=False and sends no value.
+        mock_restore_cache_with_extra_data(
+            hass,
+            [
+                (
+                    State(energy, "0.025", {"last_reset": reset}),
+                    {"native_value": 0.025, "native_unit_of_measurement": "kWh"},
+                )
+            ],
+        )
+        vue.get_devices.return_value[0].channels[-1].has_data = False
+        del usage.channels["7"]
+        emporia.LAST_DAY_UPDATE = None
+        emporia.LAST_DAY_DATA.clear()
+        emporia.LAST_MINUTE_DATA.clear()
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done(wait_background_tasks=True)
+        after = hass.states.get(energy)
+        assert after.state == "0.025"
+        assert hass.states.get("sensor.spare_power_minute_average").state == "unavailable"
