@@ -99,6 +99,15 @@ INVERT_SOLAR: bool = True
 # Channels set up as has_data=False that have since appeared in usage data; the
 # device registry is re-synced for them after the update that found them.
 CHANNELS_STARTED_REPORTING: set[tuple[int, str]] = set()
+# Emporia's per-channel has_data flag is re-read this often while running, so the
+# power sensor of a CT that stops reporting (unplugged or loose) goes unavailable
+# once Emporia marks it has_data=False; its energy sensors are not affected. Emporia
+# changes the flag itself: about 2 min after a CT appears, about 1-2 h after one is
+# removed (observed).
+HAS_DATA_REFRESH_INTERVAL = timedelta(minutes=15)
+LAST_HAS_DATA_REFRESH: datetime | None = None
+# Channels set up with has_data=True that Emporia now reports has_data=False.
+CHANNELS_NOT_REPORTING: set[tuple[int, str]] = set()
 
 TOLERATED_UPDATE_FAILURES = 2
 
@@ -128,6 +137,64 @@ async def _async_discover_devices(
     if not devices:
         devices = await loop.run_in_executor(None, vue.get_devices)
     return devices
+
+
+async def async_refresh_channel_has_data(
+    vue: PyEmVue, loop: asyncio.AbstractEventLoop
+) -> None:
+    """Apply Emporia's current has_data flag to each known channel.
+
+    Emporia sets has_data=False on a channel whose CT has stopped reporting and back
+    to True when it reports again. A channel going False has its power (minute)
+    reading dropped, so its power sensor shows unavailable instead of the last
+    reading; its energy sensors carry on as before. A channel that was
+    has_data=False at setup and goes True is treated as one that started reporting.
+    If the device list cannot be read, nothing changes.
+    """
+    if not hasattr(vue, "get_devices_v1"):
+        return
+    try:
+        devices = await loop.run_in_executor(None, vue.get_devices_v1)
+    except Exception as err:  # noqa: BLE001
+        _LOGGER.warning("Could not re-read Emporia channel status: %s", err)
+        return
+    reported: dict[tuple[int, str], bool] = {}
+    for device in devices or []:
+        for channel in device.channels or []:
+            flag = getattr(channel, "has_data", None)
+            if isinstance(flag, bool):
+                reported[(device.device_gid, channel.channel_num)] = flag
+    for gid, info in DEVICE_INFORMATION.items():
+        for channel in info.channels:
+            key = (gid, channel.channel_num)
+            if channel.channel_num == "1,2,3" or key not in reported:
+                continue
+            flag = reported[key]
+            if flag:
+                if key in CHANNELS_NOT_REPORTING:
+                    CHANNELS_NOT_REPORTING.discard(key)
+                    _LOGGER.info(
+                        "Emporia reports device %s channel %s has data again",
+                        gid,
+                        channel.channel_num,
+                    )
+                elif channel.has_data is False:
+                    channel.has_data = True
+                    CHANNELS_STARTED_REPORTING.add(key)
+                    _LOGGER.info(
+                        "Emporia reports device %s channel %s has data; adding it",
+                        gid,
+                        channel.channel_num,
+                    )
+            elif channel.has_data is not False and key not in CHANNELS_NOT_REPORTING:
+                CHANNELS_NOT_REPORTING.add(key)
+                LAST_MINUTE_DATA.pop(make_channel_id(channel, Scale.MINUTE.value), None)
+                _LOGGER.info(
+                    "Emporia reports device %s channel %s has no data (CT not "
+                    "reporting); its power sensor is unavailable until it reports again",
+                    gid,
+                    channel.channel_num,
+                )
 
 
 def _merge_discovered_devices(
@@ -711,6 +778,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     LAST_DAY_INTEGRATED_MINUTE.clear()
     LAST_MONTH_INTEGRATED_MINUTE.clear()
     CHANNELS_STARTED_REPORTING.clear()
+    CHANNELS_NOT_REPORTING.clear()
+    global LAST_HAS_DATA_REFRESH
+    LAST_HAS_DATA_REFRESH = datetime.now(UTC)
 
     entry_data = {**entry.data, **entry.options}
     _LOGGER.debug(
@@ -805,6 +875,18 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
         async_register_device_registry_listener(hass, entry)
 
+        async def _async_maybe_refresh_has_data() -> None:
+            """Re-read Emporia's has_data flags every HAS_DATA_REFRESH_INTERVAL."""
+            global LAST_HAS_DATA_REFRESH
+            now = datetime.now(UTC)
+            if (
+                LAST_HAS_DATA_REFRESH is not None
+                and now - LAST_HAS_DATA_REFRESH < HAS_DATA_REFRESH_INTERVAL
+            ):
+                return
+            LAST_HAS_DATA_REFRESH = now
+            await async_refresh_channel_has_data(vue, asyncio.get_running_loop())
+
         def _async_sync_channels_that_started_reporting() -> None:
             """Register circuit devices for channels that began reporting after setup."""
             if CHANNELS_STARTED_REPORTING:
@@ -817,6 +899,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             This is the place to pre-process the data to lookup tables
             so entities can quickly look up their data.
             """
+            await _async_maybe_refresh_has_data()
             data: dict = await update_sensors(vue, [Scale.MINUTE.value])
             _async_sync_channels_that_started_reporting()
             # store this, then have the daily sensors pull from it and integrate
@@ -829,6 +912,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         async def async_update_day_sensors() -> dict:
             global LAST_DAY_UPDATE
             global LAST_DAY_DATA
+            await _async_maybe_refresh_has_data()
             now: datetime = datetime.now(UTC)
             if not LAST_DAY_UPDATE or (now - LAST_DAY_UPDATE) > timedelta(minutes=15):
                 _LOGGER.info("Updating day sensors")
@@ -872,6 +956,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         async def async_update_month_sensors() -> dict:
             global LAST_MONTH_UPDATE
             global LAST_MONTH_DATA
+            await _async_maybe_refresh_has_data()
             now: datetime = datetime.now(UTC)
             if not LAST_MONTH_UPDATE or (now - LAST_MONTH_UPDATE) > timedelta(
                 minutes=30
@@ -2017,6 +2102,20 @@ async def parse_flattened_usage_data(
                 )
                 info_channel.has_data = True
                 CHANNELS_STARTED_REPORTING.add((gid, info_channel.channel_num))
+            elif (
+                scale == Scale.MINUTE.value
+                and (gid, info_channel.channel_num) in CHANNELS_NOT_REPORTING
+            ):
+                reported = flattened_data.get(identifier)
+                if reported is None or reported.usage is None:
+                    # Emporia says this CT is not reporting: no power reading, and
+                    # the last one is not reused.
+                    unused_data.pop(identifier, None)
+                    continue
+                CHANNELS_NOT_REPORTING.discard((gid, info_channel.channel_num))
+                _LOGGER.info(
+                    "Device %s channel %s is reporting again", gid, info_channel.channel_num
+                )
             channel_num = info_channel.channel_num
             channel: VueDeviceChannelUsage | None = flattened_data.get(identifier)
             if not channel:

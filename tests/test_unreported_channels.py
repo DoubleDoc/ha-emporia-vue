@@ -369,3 +369,124 @@ async def test_ct_port_that_starts_reporting_gets_a_sensor_and_device_without_re
     # 0.025 kWh in a minute is 60 * 1000 * 0.025 = 1500 W
     assert float(hass.states.get("sensor.spare_power_minute_average").state) == 1500.0
     assert _has_circuit_device(hass, entry.entry_id, "1-7")
+
+
+def _device_list(port_has_data: bool) -> list[VueDevice]:
+    """A fresh device list as Emporia would return it, with port 7's has_data flag."""
+    device = VueDevice(gid=1, manId="m", modelNum="Vue2", firmwareVersion="1")
+    main = VueDeviceChannel(gid=1, name="Main", channelNum="1,2,3")
+    main.has_data = True
+    port = VueDeviceChannel(gid=1, name="Spare", channelNum="7")
+    port.has_data = port_has_data
+    device.channels = [main, port]
+    return [device]
+
+
+async def test_refresh_applies_emporia_has_data_flags():
+    emporia.DEVICE_INFORMATION[1] = _panel(1, "1,2,3", "7", "8")
+    port = emporia.DEVICE_INFORMATION[1].channels[1]
+    port.has_data = True
+    unused = emporia.DEVICE_INFORMATION[1].channels[2]
+    unused.has_data = False
+    emporia.LAST_MINUTE_DATA["1-7-1MIN"] = {"usage": 0.02}
+    emporia.LAST_DAY_DATA["1-7-1D"] = {"usage": 3.0}
+    emporia.LAST_MONTH_DATA["1-7-1MON"] = {"usage": 40.0}
+    emporia.CHANNELS_STARTED_REPORTING.clear()
+    emporia.CHANNELS_NOT_REPORTING.clear()
+    vue = MagicMock()
+    loop = __import__("asyncio").get_running_loop()
+
+    def listing(port7: bool, port8: bool) -> list[VueDevice]:
+        devices = _device_list(port7)
+        extra = VueDeviceChannel(gid=1, name="Other", channelNum="8")
+        extra.has_data = port8
+        devices[0].channels.append(extra)
+        return devices
+
+    # Emporia marks port 7 has_data=False: its power reading goes, energy stays.
+    vue.get_devices_v1.return_value = listing(False, False)
+    await emporia.async_refresh_channel_has_data(vue, loop)
+    assert (1, "7") in emporia.CHANNELS_NOT_REPORTING
+    assert "1-7-1MIN" not in emporia.LAST_MINUTE_DATA
+    assert emporia.LAST_DAY_DATA["1-7-1D"] == {"usage": 3.0}
+    assert emporia.LAST_MONTH_DATA["1-7-1MON"] == {"usage": 40.0}
+    assert port.has_data is True  # energy handling is unchanged
+    assert (1, "8") not in emporia.CHANNELS_NOT_REPORTING  # never had data
+
+    # The device list cannot be read: nothing changes.
+    vue.get_devices_v1.side_effect = RuntimeError("API down")
+    await emporia.async_refresh_channel_has_data(vue, loop)
+    assert (1, "7") in emporia.CHANNELS_NOT_REPORTING
+
+    # Port 7 has data again; port 8 (False at setup) gets data: it is added.
+    vue.get_devices_v1.side_effect = None
+    vue.get_devices_v1.return_value = listing(True, True)
+    await emporia.async_refresh_channel_has_data(vue, loop)
+    assert (1, "7") not in emporia.CHANNELS_NOT_REPORTING
+    assert unused.has_data is True
+    assert (1, "8") in emporia.CHANNELS_STARTED_REPORTING
+
+
+async def test_power_goes_unavailable_and_energy_stays_when_emporia_reports_no_data(
+    hass: HomeAssistant,
+):
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={
+            CONF_EMAIL: "user@example.com",
+            CONF_PASSWORD: "pw",
+            ENABLE_1M: True,
+            ENABLE_1D: True,
+            ENABLE_1MON: False,
+        },
+    )
+    entry.add_to_hass(hass)
+    emporia.CHANNELS_NOT_REPORTING.clear()
+    emporia.LAST_DAY_UPDATE = None  # module state left by earlier tests
+    emporia.LAST_MONTH_UPDATE = None
+    vue = fake_vue()
+    port = VueDeviceChannel(gid=1, name="Spare", channelNum="7")
+    port.has_data = True
+    vue.get_devices.return_value[0].channels.append(port)
+    reporting = fake_vue().get_device_list_usage.return_value[1]
+    reporting.channels["7"] = VueDeviceChannelUsage(
+        gid=1, usage=0.025, channelNum="7", name="Spare", timestamp=NOW
+    )
+    silent = fake_vue().get_device_list_usage.return_value[1]
+    vue.get_device_list_usage.return_value = {1: reporting}
+    power = "sensor.spare_power_minute_average"
+    energy = "sensor.spare_energy_today"
+
+    with patch_login(), patch_no_stream(), patch.object(emporia, "PyEmVue", return_value=vue):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done(wait_background_tasks=True)
+        assert float(hass.states.get(power).state) == 1500.0
+        energy_before = hass.states.get(energy).state
+        assert energy_before not in ("unavailable", "unknown")
+        minute = hass.data[DOMAIN][entry.entry_id]["coordinator_1min"]
+        day = hass.data[DOMAIN][entry.entry_id]["coordinator_day_sensor"]
+
+        # CT pulled: the port leaves the usage data but Emporia still says has_data.
+        # The flag is not re-read before 15 minutes: the last reading stays.
+        vue.get_device_list_usage.return_value = {1: silent}
+        calls = vue.get_devices_v1.call_count
+        await minute.async_refresh()
+        await hass.async_block_till_done()
+        assert vue.get_devices_v1.call_count == calls
+        assert hass.states.get(power).state == "1500.0"
+
+        # Emporia marks the port has_data=False: power unavailable, energy unchanged.
+        vue.get_devices_v1.return_value = _device_list(False)
+        emporia.LAST_HAS_DATA_REFRESH = None
+        await minute.async_refresh()
+        await day.async_refresh()
+        await hass.async_block_till_done()
+        assert hass.states.get(power).state == "unavailable"
+        assert hass.states.get(energy).state == energy_before
+
+        # CT back: Emporia reports readings again; power returns at once.
+        vue.get_device_list_usage.return_value = {1: reporting}
+        await minute.async_refresh()
+        await hass.async_block_till_done()
+        assert float(hass.states.get(power).state) == 1500.0
+        assert (1, "7") not in emporia.CHANNELS_NOT_REPORTING

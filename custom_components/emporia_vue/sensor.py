@@ -25,7 +25,7 @@ from homeassistant.util import dt as dt_util
 from pyemvue.device import EVSEDevice, VueDevice, VueDeviceChannel
 from pyemvue.enums import Scale
 
-from . import determine_circuit_model
+from . import CHANNELS_NOT_REPORTING, determine_circuit_model
 from .charger_entity import (
     EmporiaLocationEntityMixin,
     evaluate_charger_substatus,
@@ -317,6 +317,19 @@ class CurrentVuePowerSensor(
                 "channel_number": str(self._channel.channel_num),
             }
         return dev_info
+
+    @property
+    def available(self) -> bool:
+        """Power is unavailable while Emporia reports the channel has no data.
+
+        Energy sensors are not affected.
+        """
+        if not super().available:
+            return False
+        if self._scale != Scale.MINUTE.value:
+            return True
+        gid = self._channel.device_gid or self._device.device_gid
+        return (gid, self._channel.channel_num) not in CHANNELS_NOT_REPORTING
 
     @property
     def last_reset(self) -> datetime | None:
