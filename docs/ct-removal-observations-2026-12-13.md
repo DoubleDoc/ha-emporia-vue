@@ -75,6 +75,39 @@ the same day (whether Emporia keeps that history and only hides it is not known)
 | HA during the block | switch unavailable; power frozen at 0.99 W | power frozen at 933.9 W; **voltages "unknown" 10:08–10:15 PM**; energy rose with the fill, then dropped back at the 10:12 PM refresh |
 | `connected` → true / data back | 10:01:40 / 10:02 PM | 10:15:09 PM, both |
 
+## Energy totals: Emporia's figure overwrites Home Assistant's
+
+The integration replaces Home Assistant's running day total with Emporia's figure at each day
+refresh (every 15 minutes) and the month total at each month refresh (every 30 minutes);
+between refreshes it adds the minute readings itself. So Emporia is the source of truth for the
+current day and month.
+
+After the S.Panel reconnected it uploaded the minutes it had buffered while blocked: Emporia's
+stored minute data (read at 11:20 PM) has real, varying power and voltage for every blocked
+minute (Hall Alcove circuit 443–448 W), not gaps. A pulled CT's minutes stay **MISSING**.
+
+Hall Alcove circuit (S.Panel port 11), energy today in Home Assistant:
+
+| Time | HA energy today | What happened |
+|---|---|---|
+| 10:04–10:08 PM | rose to 9.510 kWh | HA added the flat-filled minutes itself |
+| 10:12:19 PM | 9.510 → 9.465 | day refresh: Emporia's total, which didn't yet have the blocked minutes |
+| 10:27:20 PM | 9.546 → 9.650 (+0.104, against about +0.007 in a normal minute) | day refresh: Emporia's total now included the buffered minutes |
+| 11:25 PM | 10.064 kWh | Emporia 10.093; the gap is the minutes since the last refresh |
+
+The whole S.Panel agreed too: HA 19.748 kWh, Emporia 19.830 kWh at 11:25 PM.
+
+Limits:
+
+1. Only the current day and month are refreshed. If Emporia revises a total after midnight (for
+   example from a buffered upload that lands after the day has rolled over), Home Assistant does
+   not go back and correct the previous day.
+2. Home Assistant's statistics keep both the dip and the rise, as a negative and then a positive
+   change. Here both fell in the 10 PM hour and cancelled out; if they fall in different hours,
+   the hourly bars shift but the day total is right.
+3. Between refreshes Home Assistant's number is its own running sum, so it can briefly include
+   flat-filled minutes that Emporia later leaves out.
+
 ## What held in every case
 
 1. **A pulled CT gets 4–5 minutes of flat fill, then leaves the live data.** That's true on the
