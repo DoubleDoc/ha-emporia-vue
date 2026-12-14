@@ -96,6 +96,9 @@ LAST_MONTH_DATA: dict[str, Any] = {}
 LAST_MONTH_UPDATE: datetime | None = None
 LAST_MONTH_INTEGRATED_MINUTE: dict[str, datetime] = {}
 INVERT_SOLAR: bool = True
+# Channels set up as has_data=False that have since appeared in usage data; the
+# device registry is re-synced for them after the update that found them.
+CHANNELS_STARTED_REPORTING: set[tuple[int, str]] = set()
 
 TOLERATED_UPDATE_FAILURES = 2
 
@@ -707,6 +710,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     DEVICE_INFORMATION = {}
     LAST_DAY_INTEGRATED_MINUTE.clear()
     LAST_MONTH_INTEGRATED_MINUTE.clear()
+    CHANNELS_STARTED_REPORTING.clear()
 
     entry_data = {**entry.data, **entry.options}
     _LOGGER.debug(
@@ -801,6 +805,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
         async_register_device_registry_listener(hass, entry)
 
+        def _async_sync_channels_that_started_reporting() -> None:
+            """Register circuit devices for channels that began reporting after setup."""
+            if CHANNELS_STARTED_REPORTING:
+                CHANNELS_STARTED_REPORTING.clear()
+                async_setup_device_registry(hass, entry, DEVICE_INFORMATION)
+
         async def async_update_data_1min() -> dict:
             """Fetch data from API endpoint at a 1 minute interval.
 
@@ -808,6 +818,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             so entities can quickly look up their data.
             """
             data: dict = await update_sensors(vue, [Scale.MINUTE.value])
+            _async_sync_channels_that_started_reporting()
             # store this, then have the daily sensors pull from it and integrate
             # then the daily can "true up" hourly (or more frequent) in case it's incorrect
             if data:
@@ -823,6 +834,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 _LOGGER.info("Updating day sensors")
                 LAST_DAY_UPDATE = now
                 updated_day_data = await update_sensors(vue, [Scale.DAY.value])
+                _async_sync_channels_that_started_reporting()
                 apply_api_update_debounce(updated_day_data, LAST_DAY_DATA, "day")
                 LAST_DAY_DATA = updated_day_data
             else:
@@ -867,6 +879,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 _LOGGER.info("Updating month sensors")
                 LAST_MONTH_UPDATE = now
                 updated_month_data = await update_sensors(vue, [Scale.MONTH.value])
+                _async_sync_channels_that_started_reporting()
                 apply_api_update_debounce(
                     updated_month_data,
                     LAST_MONTH_DATA,
@@ -1989,8 +2002,21 @@ async def parse_flattened_usage_data(
         for info_channel in info.channels:
             identifier: str = make_channel_id(info_channel, scale)
             if info_channel.has_data is False:
-                unused_data.pop(identifier, None)
-                continue
+                reported = flattened_data.get(identifier)
+                if reported is None or reported.usage is None:
+                    unused_data.pop(identifier, None)
+                    continue
+                # Emporia returns usage only for channels it considers active, so a
+                # channel that was has_data=False at setup (a loose or newly added
+                # CT) and now has a reading has started reporting. Treat it as active
+                # from now on instead of waiting for a reload.
+                _LOGGER.info(
+                    "Device %s channel %s started reporting; adding it",
+                    gid,
+                    info_channel.channel_num,
+                )
+                info_channel.has_data = True
+                CHANNELS_STARTED_REPORTING.add((gid, info_channel.channel_num))
             channel_num = info_channel.channel_num
             channel: VueDeviceChannelUsage | None = flattened_data.get(identifier)
             if not channel:

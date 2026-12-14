@@ -276,3 +276,96 @@ async def test_entity_is_added_when_a_mains_channel_starts_reporting(hass: HomeA
     assert MAINS_FROM in hass.states.async_entity_ids("sensor")
     # 0.01 kWh in a minute is 60 * 1000 * 0.01 = 600 W
     assert float(hass.states.get(MAINS_FROM).state) == 600.0
+
+
+async def test_parse_promotes_a_has_data_false_channel_once_it_reports():
+    """A CT port that was has_data=False at setup is used once Emporia returns a reading."""
+    device = _panel(1, "1,2,3", "9", "10")
+    for ch in device.channels:
+        if ch.channel_num in ("9", "10"):
+            ch.has_data = False
+    emporia.DEVICE_INFORMATION[1] = device
+    emporia.CHANNELS_STARTED_REPORTING.clear()
+    flattened = {
+        "1-1,2,3-1MIN": VueDeviceChannelUsage(
+            gid=1, usage=0.3, channelNum="1,2,3", name="Main", timestamp=NOW
+        ),
+        "1-10-1MIN": VueDeviceChannelUsage(
+            gid=1, usage=0.025, channelNum="10", name="10", timestamp=NOW
+        ),
+    }
+    data: dict = {}
+    await emporia.parse_flattened_usage_data(flattened, Scale.MINUTE.value, data, NOW, NOW)
+    assert data["1-10-1MIN"]["usage"] == 0.025
+    assert "1-9-1MIN" not in data  # still empty: not in the usage data
+    has_data = {ch.channel_num: ch.has_data for ch in device.channels}
+    assert has_data["10"] is True
+    assert has_data["9"] is False
+    assert emporia.CHANNELS_STARTED_REPORTING == {(1, "10")}
+
+
+async def test_parse_keeps_a_has_data_false_channel_off_while_its_usage_is_null():
+    device = _panel(1, "1,2,3", "9")
+    device.channels[1].has_data = False
+    emporia.DEVICE_INFORMATION[1] = device
+    emporia.CHANNELS_STARTED_REPORTING.clear()
+    flattened = {
+        "1-9-1MIN": VueDeviceChannelUsage(
+            gid=1, usage=None, channelNum="9", name="9", timestamp=NOW
+        ),
+    }
+    data: dict = {}
+    await emporia.parse_flattened_usage_data(flattened, Scale.MINUTE.value, data, NOW, NOW)
+    assert "1-9-1MIN" not in data
+    assert device.channels[1].has_data is False
+    assert not emporia.CHANNELS_STARTED_REPORTING
+
+
+def _has_circuit_device(hass: HomeAssistant, entry_id: str, ident: str) -> bool:
+    from homeassistant.helpers import device_registry as dr
+
+    return any(
+        (DOMAIN, ident) in device.identifiers
+        for device in dr.async_entries_for_config_entry(dr.async_get(hass), entry_id)
+    )
+
+
+async def test_ct_port_that_starts_reporting_gets_a_sensor_and_device_without_reload(
+    hass: HomeAssistant,
+):
+    """A CT plugged in after setup (has_data=False then) appears without a reload."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={
+            CONF_EMAIL: "user@example.com",
+            CONF_PASSWORD: "pw",
+            ENABLE_1M: True,
+            ENABLE_1D: False,
+            ENABLE_1MON: False,
+        },
+    )
+    entry.add_to_hass(hass)
+    vue = fake_vue()
+    port = VueDeviceChannel(gid=1, name="Spare", channelNum="7")
+    port.has_data = False
+    vue.get_devices.return_value[0].channels.append(port)
+
+    with patch_login(), patch_no_stream(), patch.object(emporia, "PyEmVue", return_value=vue):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done(wait_background_tasks=True)
+        assert "sensor.spare_power_minute_average" not in hass.states.async_entity_ids("sensor")
+        assert not _has_circuit_device(hass, entry.entry_id, "1-7")
+
+        later = fake_vue().get_device_list_usage.return_value[1]
+        later.channels["7"] = VueDeviceChannelUsage(
+            gid=1, usage=0.025, channelNum="7", name="Spare", timestamp=NOW
+        )
+        vue.get_device_list_usage.return_value = {1: later}
+        coordinator = hass.data[DOMAIN][entry.entry_id]["coordinator_1min"]
+        await coordinator.async_request_refresh()
+        await hass.async_block_till_done()
+
+    assert "sensor.spare_power_minute_average" in hass.states.async_entity_ids("sensor")
+    # 0.025 kWh in a minute is 60 * 1000 * 0.025 = 1500 W
+    assert float(hass.states.get("sensor.spare_power_minute_average").state) == 1500.0
+    assert _has_circuit_device(hass, entry.entry_id, "1-7")
