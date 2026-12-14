@@ -789,7 +789,11 @@ class EmporiaChargerSessionEnergySensor(EmporiaChargerSensorBase):
 
     @property
     def native_value(self) -> float | None:
-        """Return the energy delivered in the active or most recent session."""
+        """Return the energy delivered in the active session.
+
+        Emporia clears the session data when the vehicle is unplugged, so this is
+        None (unknown) between sessions.
+        """
         data = self._get_charger_data()
         if data:
             evse_control = getattr(data, "evse_control", None)
@@ -906,7 +910,11 @@ class EmporiaChargerSessionCostSensor(EmporiaChargerSensorBase):
 
     @property
     def native_value(self) -> float | None:
-        """Return the cost incurred in the active or most recent session."""
+        """Return the cost incurred in the active session.
+
+        Emporia clears the session data when the vehicle is unplugged, so this is
+        None (unknown) between sessions.
+        """
         data = self._get_charger_data()
         if data:
             evse_control = getattr(data, "evse_control", None)
@@ -940,7 +948,11 @@ class EmporiaChargerPlugInTimeSensor(EmporiaChargerSensorBase):
 
     @property
     def native_value(self) -> datetime | None:
-        """Return the vehicle plug-in timestamp."""
+        """Return when the vehicle was plugged in for the active session.
+
+        Emporia clears the session data when the vehicle is unplugged, so this is
+        None (unknown) between sessions.
+        """
         data = self._get_charger_data()
         if data:
             evse_control = getattr(data, "evse_control", None)

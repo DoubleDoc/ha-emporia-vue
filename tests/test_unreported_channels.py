@@ -770,3 +770,36 @@ async def test_energy_today_keeps_its_value_across_a_restart_while_emporia_has_n
         after = hass.states.get(energy)
         assert after.state == "0.025"
         assert hass.states.get("sensor.spare_power_minute_average").state == "unavailable"
+
+
+async def test_leftover_grid_minute_power_sensor_is_removed_without_a_value(
+    hass: HomeAssistant,
+):
+    """MainsFromGrid/MainsToGrid: Emporia sends day/month energy, and (without solar)
+    no per-minute value. A leftover minute power sensor is removed at startup unless
+    Emporia has a minute value for it; energy sensors are untouched."""
+    from homeassistant.helpers import entity_registry as er
+
+    entry = MockConfigEntry(domain=DOMAIN)
+    entry.add_to_hass(hass)
+    reg = er.async_get(hass)
+    for uid in (
+        "sensor.emporia_vue.instant.1-MainsFromGrid",
+        "sensor.emporia_vue.instant.1-MainsToGrid",
+        "sensor.emporia_vue.instant.2-MainsFromGrid",
+        "sensor.emporia_vue.1D.1-MainsFromGrid",
+        "sensor.emporia_vue.instant.1-1,2,3",
+    ):
+        reg.async_get_or_create("sensor", DOMAIN, uid, config_entry=entry)
+    minute_data = {
+        "1-MainsToGrid-1MIN": {"usage": None},
+        "2-MainsFromGrid-1MIN": {"usage": 0.02},  # a solar account with a live value
+        "1-1,2,3-1MIN": {"usage": 0.3},
+    }
+    emporia.remove_minute_power_without_data(hass, entry, minute_data)
+    left = {e.unique_id for e in er.async_entries_for_config_entry(reg, entry.entry_id)}
+    assert left == {
+        "sensor.emporia_vue.instant.2-MainsFromGrid",
+        "sensor.emporia_vue.1D.1-MainsFromGrid",
+        "sensor.emporia_vue.instant.1-1,2,3",
+    }
