@@ -1,6 +1,7 @@
 """The Emporia Vue integration."""
 
 import asyncio
+import copy
 import calendar
 import logging
 import re
@@ -112,6 +113,12 @@ LAST_HAS_DATA_REFRESH: datetime | None = None
 # the channel's power sensor is unavailable until a reading arrives.
 MINUTES_WITHOUT_READING: dict[str, tuple[int, datetime]] = {}
 MINUTES_OF_GRACE = 1
+# Devices Emporia currently reports as not connected (device status call or stream).
+# Their minute power sensors are unavailable while here. Only explicit reports count.
+DEVICES_DISCONNECTED: set[int] = set()
+# Minute channel identifiers whose power sensor existed before this start but which
+# had no reading at setup: their power sensor is created and starts unavailable.
+SILENT_AT_START: set[str] = set()
 
 TOLERATED_UPDATE_FAILURES = 2
 
@@ -610,6 +617,68 @@ def async_setup_device_registry(
             )
 
 
+def keep_known_power_channels(
+    hass: HomeAssistant,
+    entry: ConfigEntry,
+    device_info_map: dict[int, VueDevice],
+) -> None:
+    """Keep channels flagged has_data=False that already have a power sensor.
+
+    Such a channel's CT was reporting before (its minute power sensor is in the
+    entity registry) and is not now. Treat it as active so its entities are created
+    and not pruned; its power sensor starts unavailable (SILENT_AT_START) until a
+    reading arrives. Channels with no power sensor in the registry (empty ports,
+    unused legs) are left alone, so no dummy entities are created.
+    """
+    prefix = "sensor.emporia_vue.instant."
+    known: set[str] = {
+        entity.unique_id[len(prefix):]
+        for entity in er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id)
+        if entity.unique_id.startswith(prefix)
+    }
+    for device in device_info_map.values():
+        for channel in device.channels or []:
+            if channel.has_data is not False or channel.channel_num == "1,2,3":
+                continue
+            if f"{device.device_gid}-{channel.channel_num}" not in known:
+                continue
+            channel.has_data = True
+            SILENT_AT_START.add(make_channel_id(channel, Scale.MINUTE.value))
+            _LOGGER.info(
+                "Device %s channel %s has no data but had a power sensor; keeping it "
+                "(unavailable until a reading arrives)",
+                device.device_gid,
+                channel.channel_num,
+            )
+
+
+def apply_device_connectivity(items: list[dict[str, Any]] | None) -> bool:
+    """Record Emporia's connected flag for known devices. Returns True on a change."""
+    changed = False
+    for item in items or []:
+        if not isinstance(item, dict) or "connected" not in item:
+            continue
+        try:
+            gid = int(item.get("device_gid") or item.get("deviceGid") or 0)
+        except (TypeError, ValueError):
+            continue
+        if gid not in DEVICE_INFORMATION:
+            continue
+        if item["connected"] is False and gid not in DEVICES_DISCONNECTED:
+            DEVICES_DISCONNECTED.add(gid)
+            changed = True
+            _LOGGER.info(
+                "Emporia reports device %s is not connected; its power sensors are "
+                "unavailable until it reconnects",
+                gid,
+            )
+        elif item["connected"] is True and gid in DEVICES_DISCONNECTED:
+            DEVICES_DISCONNECTED.discard(gid)
+            changed = True
+            _LOGGER.info("Emporia reports device %s is connected again", gid)
+    return changed
+
+
 def async_prune_stale_devices(
     hass: HomeAssistant,
     entry: ConfigEntry,
@@ -763,6 +832,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     LAST_MONTH_INTEGRATED_MINUTE.clear()
     CHANNELS_STARTED_REPORTING.clear()
     MINUTES_WITHOUT_READING.clear()
+    DEVICES_DISCONNECTED.clear()
+    SILENT_AT_START.clear()
     global LAST_HAS_DATA_REFRESH
     LAST_HAS_DATA_REFRESH = datetime.now(UTC)
 
@@ -850,6 +921,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 _LOGGER.debug("Failed to refresh sites from Emporia: %s", err)
 
         await _async_refresh_sites()
+
+        # Channels Emporia flags has_data=False but whose power sensor already exists
+        # (a CT pulled before this start) keep their entities: power starts unavailable.
+        keep_known_power_channels(hass, entry, DEVICE_INFORMATION)
 
         # Safely prune stale uncustomized dummy CT circuit devices from Device Registry
         async_prune_stale_devices(hass, entry, DEVICE_INFORMATION)
@@ -1072,9 +1147,22 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 outlets: list[OutletDevice]
                 chargers: list[EVSEDevice]
 
+                probes = []
+                for known_device in DEVICE_INFORMATION.values():
+                    probe = copy.copy(known_device)
+                    probe.connected = None
+                    probes.append(probe)
                 outlets, chargers = await hass.async_add_executor_job(
-                    vue.get_devices_status
+                    vue.get_devices_status, probes
                 )
+                if apply_device_connectivity(
+                    [
+                        {"device_gid": probe.device_gid, "connected": probe.connected}
+                        for probe in probes
+                        if probe.connected is not None
+                    ]
+                ) and coordinator_1min is not None:
+                    coordinator_1min.async_update_listeners()
 
                 excess_monitors = None
                 excess_solar_by_device_id: dict[str, Any] = {}
@@ -1232,6 +1320,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
                 async def _async_handle_stream_delta(delta: DeviceStatusDelta) -> None:
                     """Handle incoming SSE status delta and update coordinator and registry."""
+                    # Monitors' connected flag drives their power sensors' availability.
+                    if apply_device_connectivity(delta.devices_connected) and (
+                        coordinator_1min is not None
+                    ):
+                        coordinator_1min.async_update_listeners()
                     if coordinator_device_status is not None:
                         if not coordinator_device_status.data:
                             coordinator_device_status.data = {}
@@ -2397,6 +2490,9 @@ def count_minute_without_reading(
     Returns (no_reading, usage to show).
     """
     previous = LAST_MINUTE_DATA.get(identifier) or {}
+    if identifier in SILENT_AT_START:
+        MINUTES_WITHOUT_READING[identifier] = (MINUTES_OF_GRACE + 1, data_time)
+        return True, None
     if last_usage is None and not previous.get("no_reading"):
         return False, last_usage
     count, counted_time = MINUTES_WITHOUT_READING.get(identifier, (0, None))
@@ -2418,6 +2514,7 @@ def count_minute_without_reading(
 
 def clear_minutes_without_reading(identifier: str, gid: int, channel_num: str) -> None:
     """A reading arrived: reset the channel's count of minutes without one."""
+    SILENT_AT_START.discard(identifier)
     count, _ = MINUTES_WITHOUT_READING.pop(identifier, (0, None))
     if count > MINUTES_OF_GRACE:
         _LOGGER.info(

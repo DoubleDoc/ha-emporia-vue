@@ -25,7 +25,7 @@ from homeassistant.util import dt as dt_util
 from pyemvue.device import EVSEDevice, VueDevice, VueDeviceChannel
 from pyemvue.enums import Scale
 
-from . import determine_circuit_model
+from . import DEVICES_DISCONNECTED, determine_circuit_model
 from .charger_entity import (
     EmporiaLocationEntityMixin,
     evaluate_charger_substatus,
@@ -320,7 +320,8 @@ class CurrentVuePowerSensor(
 
     @property
     def available(self) -> bool:
-        """Minute power is unavailable while Emporia sends no reading for the channel.
+        """Minute power is unavailable while its device is disconnected or Emporia sends
+        no reading for the channel.
 
         Set after one grace minute (see count_minute_without_reading); the first
         reading brings it back. Energy and other scales are not affected.
@@ -330,6 +331,8 @@ class CurrentVuePowerSensor(
         if self._scale != Scale.MINUTE.value:
             return True
         data = self.coordinator.data.get(self._id) if self.coordinator.data else None
+        if data and data.get("device_gid") in DEVICES_DISCONNECTED:
+            return False
         return not (data and data.get("no_reading"))
 
     @property

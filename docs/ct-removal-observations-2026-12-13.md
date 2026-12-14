@@ -208,4 +208,21 @@ Per port, 1-minute power sensors only:
 - Emporia's 4–5 minutes of flat fill look like real readings and cannot be caught, so a pulled
   CT's power goes unavailable about 6 minutes after the pull.
 
+Added in 0.13.1-dd.91:
+
+- While Emporia reports a device not connected (device status call, and the DEVICE_STATUS stream
+  the integration already uses), all of that device's 1-minute power sensors are unavailable at
+  once, with no grace minute. Only explicit reports count (pyemvue's default for a device's
+  `connected` is False, so "not heard yet" is not treated as offline). Back on when it is reported
+  connected and has a reading.
+- At startup, a channel Emporia flags `has_data` false that already has a power sensor in Home
+  Assistant's entity registry keeps its entities (not pruned) and its power sensor starts
+  unavailable until a reading arrives. Before, a restart with a CT out removed the power sensor
+  (and the device if it had no energy sensors). Channels with no power sensor in the registry
+  still get no entities.
+- Tested with the 0.13.1-dd.90 build on 2026-12-14: both pulled CTs (Oven, Inverter port 11) went
+  unavailable at 12:51:19 AM, about 6½ minutes after the pull, one minute after leaving the live
+  minute data; both came back with their first reading, under their old entity IDs, about 2
+  minutes after being plugged in.
+
 Caveats: one installation, one evening, four pulls, two plug-ins, two device blocks. Not a rule.
