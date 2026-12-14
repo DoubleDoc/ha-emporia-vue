@@ -54,6 +54,22 @@ Ports with `has_data` **true** stay in every scale where they have usage in the 
 Ports with `has_data` **false** are gone from every scale, including their usage from earlier
 the same day (whether Emporia keeps that history and only hides it is not known).
 
+### Later: port 11's `has_data` cleared after midnight
+
+- Port 11 (pulled 10:27:47 PM) went `has_data` false at **12:05:08 AM** on 2026-12-14, 1 h 38 min
+  after the pull and 5 minutes after midnight. The 0.13.1-dd.10 build, still installed, made its
+  power sensor unavailable at 12:13:24 AM (its next 15-minute flag check); its energy sensors stayed
+  available.
+- Port 11 had two complete stored hours (8 PM and 9 PM), so "no complete hour stored" does not
+  explain this flip. Its timing fits a check against the current day (no data on the new day),
+  but that is one case and unverified.
+- At 12:21:52 AM the Oven (pulled 11:03:18 PM, no stored minutes since midnight) was still
+  `has_data` true. Asked at day, month and year scale at that moment, Emporia still returned the
+  previous day's figures for both ports (Oven 0.640 kWh, port 11 4.007 kWh, devices set to
+  America/New_York), and port 11 was present despite its flag being false. So the earlier
+  "flag false means absent from every scale" did not hold here, at least in the first minutes
+  after midnight.
+
 ## CT plugged in
 
 | | Port 11 (7:24 PM, dd.8) | Port 12 (10:49:37 PM, dd.10) |
