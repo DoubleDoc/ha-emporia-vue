@@ -22,7 +22,7 @@ Devices: an Emporia Vue 3 ("Inverter Vue"), a Vue 2 ("main Vue 2"), a Vue 3 subp
 | Reporting before the pull | ~38 min | ~3 h | ~4 min | days |
 | **Pulled** | 7:22 PM | 10:27:47 PM | 10:53:26 PM | 11:03:18 PM |
 | Flat fill (value repeated) | 7:22–7:26 PM at 1,998.5 W | 10:27–10:30 PM at 2,025.6 W | ~10:53:45–10:57:53 PM at 1,454 W (not the last real value) | 11:04:26–11:08:34 PM at 84 W |
-| Left the 1-minute data | ~7:27 PM, after 1 null minute | 10:31:09 PM | 10:57:09 PM | 11:08:08 PM |
+| Left the 1-minute data | ~7:27 PM (a null minute before it was reported at the time but is not in the logs; unverified) | 10:31:09 PM | 10:57:09 PM | 11:08:08 PM |
 | Left the 1-second data | not watched | not watched | 10:57:58 PM | ~11:08:39 PM |
 | **Gone from the app (live view)** | after the fill (time not logged) | ~10:31 PM | ~10:58 PM | ~11:08:50 PM |
 | **`has_data` → false** | between 8:35 and 9:25 PM (1¼–2 h) | still true at 11:11 PM (44 min) | **10:55:08 PM (1¾ min)** | still true at 11:11 PM (8 min) |
@@ -149,38 +149,47 @@ years of reports from many installations; these tests are one evening on one.
 Not found in his comments: anything on `has_data`, on the DEVICE_STATUS stream, or on how soon a
 pulled CT disappears.
 
-## Recommended logic for making a port's power unavailable (proposal, not built)
+## Missing versus null
 
-Make a port's power sensor unavailable in the first minute Emporia's minute data leaves the port
-out entirely while its device is still reporting, and bring it back with the first real reading.
-Use the two flags as backups.
+Emporia's live usage reply lists channels, each with a `usage` value. A channel can be **missing**
+(not in the list at all) or **null** (listed with `usage: null`).
 
-| Signal | Means | When it came in these tests |
+| When (2026-12-13) | Device and channel | What the live minute data showed |
 |---|---|---|
-| 1. Port missing from the minute data while the device's other channels are present | Emporia has no data for that port this minute | 4–5 min after every pull (5 of 5, Vue 2 and Vue 3) |
-| 2. Device `connected` false | whole Vue or plug offline: all its power sensors unavailable | about 1 min after every block (2 of 2) |
-| 3. `has_data` false | Emporia has stopped counting the port | 1¾ min to 2+ h; still pending on two ports |
+| through 10:02:07 PM (logger started 10:00:28 PM; blocked since 9:48:59 PM) | smart plug, its one channel | null, then a value at 10:02:08 PM |
+| 10:08:08–10:15:09 PM | S.Panel Vue 3, whole-device total | null for 7 minutes; its individual ports were missing over the same period |
+| after each flat fill | each pulled CT (all four) | missing |
 
-Back on: the first real reading, or either flag returning to true.
+In these tests, null appeared only on an offline device's whole-device channel; single ports went
+missing. The integration author reports both during API trouble, so neither alone tells a lost CT
+from an API problem.
 
-Why "missing" rather than null, timers or the flag:
+## Design chosen: power unavailable when Emporia sends no reading (0.13.1-dd.90)
 
-- It is Emporia's own statement, with no timer or value-guessing on the integration's side. The
-  app's live view uses the same signal; it hid the port at that moment every time.
-- A null reading is different. The integration author's notes on the issue tracker describe nulls
-  and zeros as the live API's normal flakiness, so the last value should keep being reused for
-  nulls and a flaky minute does not flicker the sensor.
-- `has_data` is too unpredictable to be the main trigger, but it is the right signal for adding
-  new ports (true within about 30 seconds of a CT being plugged in).
+The integration previously reused a port's last power value for every minute without a reading,
+indefinitely (a pulled CT's power showed its last value for hours). The live minute data is the
+only responsive source: `has_data` turns on early but turns off slowly and from old history, and
+Emporia's stored data can lag by hours. So the power sensor no longer tries to decide whether a CT
+was lost; it only stops showing a value when Emporia's live minute data has none.
 
-Limits that stay:
+Per port, 1-minute power sensors only:
 
-1. The 4–5 minutes of flat fill before the port goes missing cannot be caught as it happens.
-   Power shows the frozen value and energy counts it until Emporia's refresh corrects the total.
-   Only the stored data labels those minutes MISSING, and only later.
-2. Some ports are always missing by design, such as a Vue's merged-circuit branches. The rule must
-   apply only to ports that have reported since setup, or those would go unavailable for good.
-3. Not yet proven: that a working port never goes missing for a minute for no reason. These tests
-   had 69 minutes with no unexplained absence; longer recording is needed before relying on it.
+| Minute | Live minute data for the port | Power sensor | Energy |
+|---|---|---|---|
+| Normal | a reading (0 counts as a reading) | shows it | counted |
+| 1st minute with no reading (missing or null) | none | grace: keeps the last real value | not counted |
+| 2nd consecutive minute with no reading | none | unavailable | not counted; day/month totals still come from Emporia's refreshes |
+| Any later minute with a reading | a reading | available again; counter reset | counted |
+
+- Missing and null are treated the same.
+- Applies to every channel that has reported since Home Assistant started, including the
+  whole-device total and Balance. Channels that never report still get no entity.
+- An offline device or an API outage makes the affected power sensors unavailable after the grace
+  minute, instead of freezing them; power history then shows gaps during outages.
+- The earlier `has_data`-false rule (dd.10) is removed: it was slow, and a port Emporia flags false
+  is also missing from the live data. `has_data` is still used to add new ports.
+- Energy, voltage, the 1-second sensors and automatic creation of new CT ports are unchanged.
+- Emporia's 4–5 minutes of flat fill look like real readings and cannot be caught, so a pulled
+  CT's power goes unavailable about 6 minutes after the pull.
 
 Caveats: one installation, one evening, four pulls, two plug-ins, two device blocks. Not a rule.
