@@ -99,6 +99,12 @@ INVERT_SOLAR: bool = True
 # Channels set up as has_data=False that have since appeared in usage data; the
 # device registry is re-synced for them after the update that found them.
 CHANNELS_STARTED_REPORTING: set[tuple[int, str]] = set()
+# A minute reading missing for longer than this (CT unplugged or loose, device
+# offline) is no longer covered by the last reading: the channel goes unavailable
+# until it reports again. Shorter gaps keep showing the last reading.
+MAX_MINUTE_GAP = timedelta(minutes=3)
+# When each channel's current run of missing minute readings started.
+MINUTE_MISSING_SINCE: dict[str, datetime] = {}
 
 TOLERATED_UPDATE_FAILURES = 2
 
@@ -711,6 +717,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     LAST_DAY_INTEGRATED_MINUTE.clear()
     LAST_MONTH_INTEGRATED_MINUTE.clear()
     CHANNELS_STARTED_REPORTING.clear()
+    MINUTE_MISSING_SINCE.clear()
 
     entry_data = {**entry.data, **entry.options}
     _LOGGER.debug(
@@ -2055,6 +2062,20 @@ async def parse_flattened_usage_data(
             estimated: bool = raw_usage is None
             if raw_usage is None:
                 fixed_usage = handle_none_usage(scale, identifier)
+                if fixed_usage is not None and scale == Scale.MINUTE.value:
+                    missing_since = MINUTE_MISSING_SINCE.setdefault(
+                        identifier, local_time
+                    )
+                    if local_time - missing_since >= MAX_MINUTE_GAP:
+                        # Missing too long to keep showing the last reading.
+                        _LOGGER.info(
+                            "Device %s channel %s has not reported since %s; "
+                            "marking it unavailable",
+                            gid,
+                            channel_num,
+                            missing_since.isoformat(),
+                        )
+                        fixed_usage = None
                 if fixed_usage is None:
                     # The split-phase mains legs never carry usage; they exist for
                     # their voltage, which comes from a separate request. Keep them
@@ -2077,6 +2098,7 @@ async def parse_flattened_usage_data(
                     )
             else:
                 fixed_usage = raw_usage
+                MINUTE_MISSING_SINCE.pop(identifier, None)
 
             if fixed_usage is not None:
                 bidirectional = "bidirectional" in info_channel.type.lower()

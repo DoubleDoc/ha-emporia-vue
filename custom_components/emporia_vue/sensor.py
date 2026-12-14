@@ -326,6 +326,15 @@ class CurrentVuePowerSensor(
         return None
 
     @property
+    def available(self) -> bool:
+        """Unavailable while the channel has no data (e.g. an unplugged CT)."""
+        return (
+            super().available
+            and bool(self.coordinator.data)
+            and self._id in self.coordinator.data
+        )
+
+    @property
     def native_value(self) -> float | None:
         """Return the state of the sensor."""
         if self.coordinator.data and self._id in self.coordinator.data:

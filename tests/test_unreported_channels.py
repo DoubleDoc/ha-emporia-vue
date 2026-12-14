@@ -369,3 +369,97 @@ async def test_ct_port_that_starts_reporting_gets_a_sensor_and_device_without_re
     # 0.025 kWh in a minute is 60 * 1000 * 0.025 = 1500 W
     assert float(hass.states.get("sensor.spare_power_minute_average").state) == 1500.0
     assert _has_circuit_device(hass, entry.entry_id, "1-7")
+
+
+async def test_parse_keeps_the_last_reading_for_a_short_gap_then_drops_the_channel():
+    """A missing minute reuses the last reading for up to 3 minutes, then the channel
+    is dropped (its sensor goes unavailable) until it reports again."""
+    from datetime import timedelta
+
+    emporia.DEVICE_INFORMATION[1] = _panel(1, "1,2,3", "7")
+    emporia.LAST_MINUTE_DATA.clear()
+    emporia.MINUTE_MISSING_SINCE.clear()
+
+    def sample(minute: int, port_usage):
+        when = NOW + timedelta(minutes=minute)
+        flattened = {
+            "1-1,2,3-1MIN": VueDeviceChannelUsage(
+                gid=1, usage=0.3, channelNum="1,2,3", name="Main", timestamp=when
+            ),
+        }
+        if port_usage is not None:
+            flattened["1-7-1MIN"] = VueDeviceChannelUsage(
+                gid=1, usage=port_usage, channelNum="7", name="7", timestamp=when
+            )
+        return flattened, when
+
+    present = []
+    for minute, port_usage in enumerate([0.02, None, None, None, None, 0.03]):
+        flattened, when = sample(minute, port_usage)
+        data: dict = {}
+        await emporia.parse_flattened_usage_data(
+            flattened, Scale.MINUTE.value, data, when, when
+        )
+        emporia.LAST_MINUTE_DATA.clear()
+        emporia.LAST_MINUTE_DATA.update(data)
+        present.append(data["1-7-1MIN"]["usage"] if "1-7-1MIN" in data else None)
+        if minute in (1, 2, 3):
+            assert data["1-7-1MIN"]["estimated"] is True
+
+    # minute 0 real; 1-3 reuse the last reading (missing for 0, 1 and 2 minutes);
+    # minute 4 has been missing for 3 minutes: dropped; minute 5 reports again.
+    assert present == [0.02, 0.02, 0.02, 0.02, None, 0.03]
+    assert "1-7-1MIN" not in emporia.MINUTE_MISSING_SINCE
+
+
+async def test_power_sensor_goes_unavailable_when_its_ct_stops_reporting(hass: HomeAssistant):
+    from datetime import timedelta
+
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={
+            CONF_EMAIL: "user@example.com",
+            CONF_PASSWORD: "pw",
+            ENABLE_1M: True,
+            ENABLE_1D: False,
+            ENABLE_1MON: False,
+        },
+    )
+    entry.add_to_hass(hass)
+    vue = fake_vue()
+    vue.get_devices.return_value[0].channels.append(
+        VueDeviceChannel(gid=1, name="Spare", channelNum="7")
+    )
+
+    def usage_at(minute: int, port_reports: bool):
+        when = NOW + timedelta(minutes=minute)
+        usage = VueUsageDevice(gid=1, timestamp=when)
+        usage.channels = {
+            "1,2,3": VueDeviceChannelUsage(
+                gid=1, usage=0.5, channelNum="1,2,3", name="Main", timestamp=when
+            )
+        }
+        if port_reports:
+            usage.channels["7"] = VueDeviceChannelUsage(
+                gid=1, usage=0.025, channelNum="7", name="Spare", timestamp=when
+            )
+        return {1: usage}
+
+    vue.get_device_list_usage.return_value = usage_at(0, True)
+    sensor = "sensor.spare_power_minute_average"
+    with patch_login(), patch_no_stream(), patch.object(emporia, "PyEmVue", return_value=vue):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done(wait_background_tasks=True)
+        assert float(hass.states.get(sensor).state) == 1500.0
+
+        coordinator = hass.data[DOMAIN][entry.entry_id]["coordinator_1min"]
+        states = []
+        for minute, reports in ((1, False), (2, False), (3, False), (4, False), (5, True)):
+            vue.get_device_list_usage.return_value = usage_at(minute, reports)
+            await coordinator.async_refresh()
+            await hass.async_block_till_done()
+            states.append(hass.states.get(sensor).state)
+
+    assert states[:2] == ["1500.0", "1500.0"]  # short gap: last reading
+    assert states[3] == "unavailable"  # missing 3 minutes: unplugged CT
+    assert states[4] == "1500.0"  # reporting again
