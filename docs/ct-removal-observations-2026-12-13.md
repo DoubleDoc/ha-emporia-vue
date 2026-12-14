@@ -129,4 +129,38 @@ Limits:
 In 69 minutes of once-a-minute recording (10:00–11:09 PM, about 60 channels), every port that
 left the live data had a known cause (one of these pulls or blocks).
 
+## Recommended logic for making a port's power unavailable (proposal, not built)
+
+Make a port's power sensor unavailable in the first minute Emporia's minute data leaves the port
+out entirely while its device is still reporting, and bring it back with the first real reading.
+Use the two flags as backups.
+
+| Signal | Means | When it came in these tests |
+|---|---|---|
+| 1. Port missing from the minute data while the device's other channels are present | Emporia has no data for that port this minute | 4–5 min after every pull (5 of 5, Vue 2 and Vue 3) |
+| 2. Device `connected` false | whole Vue or plug offline: all its power sensors unavailable | about 1 min after every block (2 of 2) |
+| 3. `has_data` false | Emporia has stopped counting the port | 1¾ min to 2+ h; still pending on two ports |
+
+Back on: the first real reading, or either flag returning to true.
+
+Why "missing" rather than null, timers or the flag:
+
+- It is Emporia's own statement, with no timer or value-guessing on the integration's side. The
+  app's live view uses the same signal; it hid the port at that moment every time.
+- A null reading is different. The integration author's notes on the issue tracker describe nulls
+  and zeros as the live API's normal flakiness, so the last value should keep being reused for
+  nulls and a flaky minute does not flicker the sensor.
+- `has_data` is too unpredictable to be the main trigger, but it is the right signal for adding
+  new ports (true within about 30 seconds of a CT being plugged in).
+
+Limits that stay:
+
+1. The 4–5 minutes of flat fill before the port goes missing cannot be caught as it happens.
+   Power shows the frozen value and energy counts it until Emporia's refresh corrects the total.
+   Only the stored data labels those minutes MISSING, and only later.
+2. Some ports are always missing by design, such as a Vue's merged-circuit branches. The rule must
+   apply only to ports that have reported since setup, or those would go unavailable for good.
+3. Not yet proven: that a working port never goes missing for a minute for no reason. These tests
+   had 69 minutes with no unexplained absence; longer recording is needed before relying on it.
+
 Caveats: one installation, one evening, four pulls, two plug-ins, two device blocks. Not a rule.
