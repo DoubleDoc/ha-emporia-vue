@@ -1,0 +1,74 @@
+# CT removal and device-offline observations (2026-12-13)
+
+Live tests on one installation, one evening. Times are local (US Eastern), approximate to the
+minute where a once-a-minute watcher sampled. Integration: DoubleDoc build 0.13.1-dd.8 until
+9:42 PM, then 0.13.1-dd.10 (re-reads Emporia's per-channel `has_data` flag every 15 minutes and
+makes a channel's power sensor unavailable while it is false; energy sensors are not affected).
+
+Devices: an Emporia Vue 3 ("Inverter Vue"), a Vue 2 ("main Vue 2"), a Vue 3 subpanel monitor
+("S.Panel") and an Emporia smart plug. Sources watched:
+
+- `has_data` per channel from the device list (`get_devices_v1`), once a minute;
+- device `connected` from the device status call (`get_devices_status`), once a minute;
+- live usage at 1-minute scale (which channels are present, null or absent), once a minute;
+- live usage at 1-second scale, every 5 seconds (from 10:50 PM);
+- Emporia's DEVICE_STATUS server-sent-event stream (`/v1/customers/stream`, from 10:39 PM);
+- Home Assistant entity states and history.
+
+## CTs pulled while the device stayed online
+
+| | Port 10 (Inverter Vue 3) | Port 11 (Inverter Vue 3) | Port 12 (Inverter Vue 3) | Oven, port 8 (main Vue 2) |
+|---|---|---|---|---|
+| Reporting before the pull | ~38 min | ~3 h | ~4 min | days |
+| **Pulled** | 7:22 PM | 10:27:47 PM | 10:53:26 PM | 11:03:18 PM |
+| Flat fill (value repeated) | 7:22–7:26 PM at 1,998.5 W | 10:27–10:30 PM at 2,025.6 W | ~10:53:45–10:57:53 PM at 1,454 W (not the last real value) | 11:04:26–11:08:34 PM at 84 W |
+| Left the 1-minute data | ~7:27 PM, after 1 null minute | 10:31:09 PM | 10:57:09 PM | 11:08:08 PM |
+| Left the 1-second data | not watched | not watched | 10:57:58 PM | ~11:08:39 PM |
+| **Gone from the app** | after the fill (time not logged) | ~10:31 PM | ~10:58 PM | ~11:08:50 PM |
+| **`has_data` → false** | between 8:35 and 9:25 PM (1¼–2 h) | still true at 11:11 PM (44 min) | **10:55:08 PM (1¾ min)** | still true at 11:11 PM (8 min) |
+| Status stream | not running yet | not running yet | nothing | nothing |
+| **HA power** | frozen at 1,998.45 W (dd.8; entity deleted at the 9:42 PM restart) | frozen at 2,025.6 W | **unavailable at 10:57:21 PM** (dd.10) | frozen at 0.17 W |
+| HA energy today | flat fill counted (+0.23 kWh), stopped 7:27:50 PM | flat fill counted (+0.13 kWh), later lowered at a refresh | no energy sensor yet | not checked |
+
+## CT plugged in
+
+| | Port 11 (7:24 PM, dd.8) | Port 12 (10:49:37 PM, dd.10) |
+|---|---|---|
+| In the app / 1-second data | not watched | ~10:49:50 PM / 10:50:06 PM |
+| `has_data` → true | by 7:24:05 PM | 10:50:08 PM |
+| In the 1-minute data | 7:25:07 PM | ~10:51 PM |
+| **HA power sensor created, no reload** | 7:26:09 PM | 10:51:39 PM |
+| HA energy sensor | 8:07:19 PM (first day data) | none before the pull |
+
+## Whole device blocked on the network
+
+| | Smart plug | S.Panel Vue 3 |
+|---|---|---|
+| Blocked / unblocked | 9:48:59 / 9:59:55 PM | 10:03:04 / 10:14:26 PM |
+| **`connected` → false** | 9:51 PM | 10:04 PM |
+| Flat fill, then dropped from data | null in live data by 9:58 PM | fill until 10:08 PM, then all ports gone, whole-device channel null |
+| `has_data` | unchanged | unchanged |
+| HA during the block | switch unavailable; power frozen at 0.99 W | power frozen at 933.9 W; **voltages "unknown" 10:08–10:15 PM**; energy rose with the fill, then dropped back at the 10:12 PM refresh |
+| `connected` → true / data back | 10:01:40 / 10:02 PM | 10:15:09 PM, both |
+
+## What held in every case
+
+1. **A pulled CT gets 4–5 minutes of flat fill, then leaves the live data.** That's true on the
+   Vue 3 and the Vue 2, and on the 1-minute and 1-second feeds alike. The app hides the port at
+   that moment, every time.
+2. **`has_data` is inconsistent:** false after 1¾ minutes for port 12, after 1–2 hours for
+   port 10, still true for port 11 after 44 minutes and the Oven after 8 minutes.
+3. **A whole device dropping off** shows up in Emporia's `connected` flag within about a minute,
+   both in the device status call and in the status stream. `has_data` doesn't change.
+4. **A new CT is detected in about 2 minutes,** and dd.8/dd.10 create its power sensor with no
+   reload.
+5. **Flat fill is counted as real energy** and corrected later at Emporia's day/month refresh,
+   which shows up as small drops in the totals.
+6. **The status stream carries no per-port information.** It sends DEVICE_STATUS only (the only
+   event type the endpoint accepted): per device `connected` and `offline_since`, plus plug and
+   charger state.
+
+In 69 minutes of once-a-minute recording (10:00–11:09 PM, about 60 channels), every port that
+left the live data had a known cause (one of these pulls or blocks).
+
+Caveats: one installation, one evening, four pulls, two plug-ins, two device blocks. Not a rule.
