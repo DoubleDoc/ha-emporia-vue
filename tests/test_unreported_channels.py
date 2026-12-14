@@ -80,11 +80,13 @@ def _reset_globals():
     emporia.LAST_MINUTE_DATA.clear()
     emporia.LAST_DAY_DATA.clear()
     emporia.LAST_MONTH_DATA.clear()
+    emporia.MINUTES_WITHOUT_READING.clear()
     yield
     emporia.DEVICE_INFORMATION.clear()
     emporia.LAST_MINUTE_DATA.clear()
     emporia.LAST_DAY_DATA.clear()
     emporia.LAST_MONTH_DATA.clear()
+    emporia.MINUTES_WITHOUT_READING.clear()
 
 
 def _panel(gid: int = 1, *channel_nums: str) -> VueDevice:
@@ -382,17 +384,15 @@ def _device_list(port_has_data: bool) -> list[VueDevice]:
     return [device]
 
 
-async def test_refresh_applies_emporia_has_data_flags():
+async def test_refresh_only_adds_channels_and_never_removes_them():
+    """has_data turns off slowly and from old history: it is used only to add."""
     emporia.DEVICE_INFORMATION[1] = _panel(1, "1,2,3", "7", "8")
     port = emporia.DEVICE_INFORMATION[1].channels[1]
     port.has_data = True
     unused = emporia.DEVICE_INFORMATION[1].channels[2]
     unused.has_data = False
     emporia.LAST_MINUTE_DATA["1-7-1MIN"] = {"usage": 0.02}
-    emporia.LAST_DAY_DATA["1-7-1D"] = {"usage": 3.0}
-    emporia.LAST_MONTH_DATA["1-7-1MON"] = {"usage": 40.0}
     emporia.CHANNELS_STARTED_REPORTING.clear()
-    emporia.CHANNELS_NOT_REPORTING.clear()
     vue = MagicMock()
     loop = __import__("asyncio").get_running_loop()
 
@@ -403,31 +403,114 @@ async def test_refresh_applies_emporia_has_data_flags():
         devices[0].channels.append(extra)
         return devices
 
-    # Emporia marks port 7 has_data=False: its power reading goes, energy stays.
+    # Emporia marks port 7 has_data=False: nothing changes.
     vue.get_devices_v1.return_value = listing(False, False)
     await emporia.async_refresh_channel_has_data(vue, loop)
-    assert (1, "7") in emporia.CHANNELS_NOT_REPORTING
-    assert "1-7-1MIN" not in emporia.LAST_MINUTE_DATA
-    assert emporia.LAST_DAY_DATA["1-7-1D"] == {"usage": 3.0}
-    assert emporia.LAST_MONTH_DATA["1-7-1MON"] == {"usage": 40.0}
-    assert port.has_data is True  # energy handling is unchanged
-    assert (1, "8") not in emporia.CHANNELS_NOT_REPORTING  # never had data
+    assert port.has_data is True
+    assert emporia.LAST_MINUTE_DATA["1-7-1MIN"] == {"usage": 0.02}
+    assert not emporia.CHANNELS_STARTED_REPORTING
 
     # The device list cannot be read: nothing changes.
     vue.get_devices_v1.side_effect = RuntimeError("API down")
     await emporia.async_refresh_channel_has_data(vue, loop)
-    assert (1, "7") in emporia.CHANNELS_NOT_REPORTING
+    assert unused.has_data is False
 
-    # Port 7 has data again; port 8 (False at setup) gets data: it is added.
+    # Port 8 (False at setup) gets data: it is added.
     vue.get_devices_v1.side_effect = None
     vue.get_devices_v1.return_value = listing(True, True)
     await emporia.async_refresh_channel_has_data(vue, loop)
-    assert (1, "7") not in emporia.CHANNELS_NOT_REPORTING
     assert unused.has_data is True
     assert (1, "8") in emporia.CHANNELS_STARTED_REPORTING
 
 
-async def test_power_goes_unavailable_and_energy_stays_when_emporia_reports_no_data(
+def _minute(n: int) -> datetime:
+    return NOW.replace(minute=n)
+
+
+async def _parse_port7(n: int, usage: float | None, include: bool = True) -> dict:
+    """One minute of usage for a panel with port 7; include=False leaves it out."""
+    flattened = {
+        "1-1,2,3-1MIN": VueDeviceChannelUsage(
+            gid=1, usage=0.5, channelNum="1,2,3", timestamp=_minute(n)
+        )
+    }
+    if include:
+        flattened["1-7-1MIN"] = VueDeviceChannelUsage(
+            gid=1, usage=usage, channelNum="7", timestamp=_minute(n)
+        )
+    data: dict = {}
+    await emporia.parse_flattened_usage_data(
+        flattened, Scale.MINUTE.value, data, _minute(n), _minute(n)
+    )
+    emporia.LAST_MINUTE_DATA.clear()
+    emporia.LAST_MINUTE_DATA.update(data)
+    return data.get("1-7-1MIN")
+
+
+@pytest.mark.parametrize("include", [False, True], ids=["missing", "null"])
+async def test_no_reading_keeps_one_grace_minute_then_has_no_reading(include):
+    emporia.DEVICE_INFORMATION[1] = _panel(1, "1,2,3", "7")
+    first = await _parse_port7(1, 0.025)
+    assert first["usage"] == 0.025 and not first["no_reading"]
+
+    grace = await _parse_port7(2, None, include)
+    assert grace["usage"] == 0.025  # last reading kept for one minute
+    assert not grace["no_reading"]
+    assert grace["estimated"]  # not added to energy
+
+    for n in (3, 4, 5):
+        gone = await _parse_port7(n, None, include)
+        assert gone["no_reading"] and gone["usage"] is None and gone["estimated"]
+
+    back = await _parse_port7(6, 0.02)
+    assert back["usage"] == 0.02 and not back["no_reading"]
+    assert "1-7-1MIN" not in emporia.MINUTES_WITHOUT_READING
+
+    # A later single miss gets the grace minute again.
+    again = await _parse_port7(7, None, include)
+    assert again["usage"] == 0.02 and not again["no_reading"]
+
+
+async def test_a_zero_reading_is_a_reading():
+    emporia.DEVICE_INFORMATION[1] = _panel(1, "1,2,3", "7")
+    await _parse_port7(1, 0.025)
+    await _parse_port7(2, None, include=False)
+    zero = await _parse_port7(3, 0.0)
+    assert zero["usage"] == 0.0 and not zero["no_reading"]
+    zero = await _parse_port7(4, 0.0)
+    assert zero["usage"] == 0.0 and not zero["no_reading"]
+
+
+async def test_the_same_minute_parsed_twice_counts_once():
+    """The parse is re-run within one update when channels are added."""
+    emporia.DEVICE_INFORMATION[1] = _panel(1, "1,2,3", "7")
+    await _parse_port7(1, 0.025)
+    emporia.LAST_MINUTE_DATA["1-7-1MIN"]["no_reading"] = False
+    for _ in range(3):
+        data: dict = {}
+        await emporia.parse_flattened_usage_data(
+            {
+                "1-1,2,3-1MIN": VueDeviceChannelUsage(
+                    gid=1, usage=0.5, channelNum="1,2,3", timestamp=_minute(2)
+                )
+            },
+            Scale.MINUTE.value,
+            data,
+            _minute(2),
+            _minute(2),
+        )
+        assert not data["1-7-1MIN"]["no_reading"]
+    assert emporia.MINUTES_WITHOUT_READING["1-7-1MIN"][0] == 1
+
+
+async def test_a_channel_that_never_reported_is_not_counted():
+    emporia.DEVICE_INFORMATION[1] = _panel(1, "1,2,3", "7")
+    for n in (1, 2, 3):
+        assert await _parse_port7(n, None, include=False) is None
+    assert "1-7-1MIN" not in emporia.MINUTES_WITHOUT_READING
+
+
+async def test_power_goes_unavailable_and_energy_stays_when_emporia_sends_no_reading(
     hass: HomeAssistant,
 ):
     entry = MockConfigEntry(
@@ -441,7 +524,6 @@ async def test_power_goes_unavailable_and_energy_stays_when_emporia_reports_no_d
         },
     )
     entry.add_to_hass(hass)
-    emporia.CHANNELS_NOT_REPORTING.clear()
     emporia.LAST_DAY_UPDATE = None  # module state left by earlier tests
     emporia.LAST_MONTH_UPDATE = None
     vue = fake_vue()
@@ -453,10 +535,14 @@ async def test_power_goes_unavailable_and_energy_stays_when_emporia_reports_no_d
         gid=1, usage=0.025, channelNum="7", name="Spare", timestamp=NOW
     )
     silent = fake_vue().get_device_list_usage.return_value[1]
-    vue.get_device_list_usage.return_value = {1: reporting}
     power = "sensor.spare_power_minute_average"
     energy = "sensor.spare_energy_today"
 
+    def serve(usage_device: VueUsageDevice, n: int) -> None:
+        usage_device.timestamp = _minute(n)
+        vue.get_device_list_usage.return_value = {1: usage_device}
+
+    serve(reporting, 0)
     with patch_login(), patch_no_stream(), patch.object(emporia, "PyEmVue", return_value=vue):
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done(wait_background_tasks=True)
@@ -466,27 +552,23 @@ async def test_power_goes_unavailable_and_energy_stays_when_emporia_reports_no_d
         minute = hass.data[DOMAIN][entry.entry_id]["coordinator_1min"]
         day = hass.data[DOMAIN][entry.entry_id]["coordinator_day_sensor"]
 
-        # CT pulled: the port leaves the usage data but Emporia still says has_data.
-        # The flag is not re-read before 15 minutes: the last reading stays.
-        vue.get_device_list_usage.return_value = {1: silent}
-        calls = vue.get_devices_v1.call_count
+        # CT pulled: the port leaves the usage data. First minute: grace.
+        serve(silent, 1)
         await minute.async_refresh()
+        await day.async_refresh()
         await hass.async_block_till_done()
-        assert vue.get_devices_v1.call_count == calls
         assert hass.states.get(power).state == "1500.0"
 
-        # Emporia marks the port has_data=False: power unavailable, energy unchanged.
-        vue.get_devices_v1.return_value = _device_list(False)
-        emporia.LAST_HAS_DATA_REFRESH = None
+        # Second minute without a reading: power unavailable, energy unchanged.
+        serve(silent, 2)
         await minute.async_refresh()
         await day.async_refresh()
         await hass.async_block_till_done()
         assert hass.states.get(power).state == "unavailable"
         assert hass.states.get(energy).state == energy_before
 
-        # CT back: Emporia reports readings again; power returns at once.
-        vue.get_device_list_usage.return_value = {1: reporting}
+        # CT back: power returns with the first reading.
+        serve(reporting, 3)
         await minute.async_refresh()
         await hass.async_block_till_done()
         assert float(hass.states.get(power).state) == 1500.0
-        assert (1, "7") not in emporia.CHANNELS_NOT_REPORTING

@@ -107,7 +107,11 @@ CHANNELS_STARTED_REPORTING: set[tuple[int, str]] = set()
 HAS_DATA_REFRESH_INTERVAL = timedelta(minutes=15)
 LAST_HAS_DATA_REFRESH: datetime | None = None
 # Channels set up with has_data=True that Emporia now reports has_data=False.
-CHANNELS_NOT_REPORTING: set[tuple[int, str]] = set()
+# Consecutive minutes without a live reading, per minute channel identifier:
+# (count, data time of the last minute counted). After MINUTES_OF_GRACE such minutes
+# the channel's power sensor is unavailable until a reading arrives.
+MINUTES_WITHOUT_READING: dict[str, tuple[int, datetime]] = {}
+MINUTES_OF_GRACE = 1
 
 TOLERATED_UPDATE_FAILURES = 2
 
@@ -142,14 +146,12 @@ async def _async_discover_devices(
 async def async_refresh_channel_has_data(
     vue: PyEmVue, loop: asyncio.AbstractEventLoop
 ) -> None:
-    """Apply Emporia's current has_data flag to each known channel.
+    """Pick up channels that Emporia now reports as having data.
 
-    Emporia sets has_data=False on a channel whose CT has stopped reporting and back
-    to True when it reports again. A channel going False has its power (minute)
-    reading dropped, so its power sensor shows unavailable instead of the last
-    reading; its energy sensors carry on as before. A channel that was
-    has_data=False at setup and goes True is treated as one that started reporting.
-    If the device list cannot be read, nothing changes.
+    Emporia sets has_data=True within about 30 seconds of a CT being plugged in, but
+    turns it off slowly and from older history, so it is used only to add channels,
+    never to judge that one has stopped (see the no-reading rule in
+    parse_flattened_usage_data). If the device list cannot be read, nothing changes.
     """
     if not hasattr(vue, "get_devices_v1"):
         return
@@ -167,31 +169,13 @@ async def async_refresh_channel_has_data(
     for gid, info in DEVICE_INFORMATION.items():
         for channel in info.channels:
             key = (gid, channel.channel_num)
-            if channel.channel_num == "1,2,3" or key not in reported:
+            if channel.channel_num == "1,2,3" or not reported.get(key):
                 continue
-            flag = reported[key]
-            if flag:
-                if key in CHANNELS_NOT_REPORTING:
-                    CHANNELS_NOT_REPORTING.discard(key)
-                    _LOGGER.info(
-                        "Emporia reports device %s channel %s has data again",
-                        gid,
-                        channel.channel_num,
-                    )
-                elif channel.has_data is False:
-                    channel.has_data = True
-                    CHANNELS_STARTED_REPORTING.add(key)
-                    _LOGGER.info(
-                        "Emporia reports device %s channel %s has data; adding it",
-                        gid,
-                        channel.channel_num,
-                    )
-            elif channel.has_data is not False and key not in CHANNELS_NOT_REPORTING:
-                CHANNELS_NOT_REPORTING.add(key)
-                LAST_MINUTE_DATA.pop(make_channel_id(channel, Scale.MINUTE.value), None)
+            if channel.has_data is False:
+                channel.has_data = True
+                CHANNELS_STARTED_REPORTING.add(key)
                 _LOGGER.info(
-                    "Emporia reports device %s channel %s has no data (CT not "
-                    "reporting); its power sensor is unavailable until it reports again",
+                    "Emporia reports device %s channel %s has data; adding it",
                     gid,
                     channel.channel_num,
                 )
@@ -778,7 +762,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     LAST_DAY_INTEGRATED_MINUTE.clear()
     LAST_MONTH_INTEGRATED_MINUTE.clear()
     CHANNELS_STARTED_REPORTING.clear()
-    CHANNELS_NOT_REPORTING.clear()
+    MINUTES_WITHOUT_READING.clear()
     global LAST_HAS_DATA_REFRESH
     LAST_HAS_DATA_REFRESH = datetime.now(UTC)
 
@@ -2102,20 +2086,6 @@ async def parse_flattened_usage_data(
                 )
                 info_channel.has_data = True
                 CHANNELS_STARTED_REPORTING.add((gid, info_channel.channel_num))
-            elif (
-                scale == Scale.MINUTE.value
-                and (gid, info_channel.channel_num) in CHANNELS_NOT_REPORTING
-            ):
-                reported = flattened_data.get(identifier)
-                if reported is None or reported.usage is None:
-                    # Emporia says this CT is not reporting: no power reading, and
-                    # the last one is not reused.
-                    unused_data.pop(identifier, None)
-                    continue
-                CHANNELS_NOT_REPORTING.discard((gid, info_channel.channel_num))
-                _LOGGER.info(
-                    "Device %s channel %s is reporting again", gid, info_channel.channel_num
-                )
             channel_num = info_channel.channel_num
             channel: VueDeviceChannelUsage | None = flattened_data.get(identifier)
             if not channel:
@@ -2152,9 +2122,16 @@ async def parse_flattened_usage_data(
             # the day/month totals (an offline device would otherwise keep adding its
             # last minute's usage every minute until the next API refresh).
             estimated: bool = raw_usage is None
+            no_reading = False
             if raw_usage is None:
                 fixed_usage = handle_none_usage(scale, identifier)
-                if fixed_usage is None:
+                if scale == Scale.MINUTE.value:
+                    no_reading, fixed_usage = count_minute_without_reading(
+                        identifier, fixed_usage, data_time, gid, channel_num
+                    )
+                if no_reading:
+                    pass
+                elif fixed_usage is None:
                     # The split-phase mains legs never carry usage; they exist for
                     # their voltage, which comes from a separate request. Keep them
                     # (usage stays None and is never integrated) so the voltage
@@ -2176,6 +2153,8 @@ async def parse_flattened_usage_data(
                     )
             else:
                 fixed_usage = raw_usage
+                if scale == Scale.MINUTE.value:
+                    clear_minutes_without_reading(identifier, gid, channel_num)
 
             if fixed_usage is not None:
                 bidirectional = "bidirectional" in info_channel.type.lower()
@@ -2194,6 +2173,7 @@ async def parse_flattened_usage_data(
                 "reset": reset_datetime,
                 "timestamp": local_time,
                 "estimated": estimated,
+                "no_reading": no_reading,
             }
     if unused_data:
         # unused_data is not json serializable because VueDeviceChannelUsage
@@ -2400,6 +2380,52 @@ def determine_reset_datetime(
             target_day_previous_month = min(cycle_start, last_day_previous_month)
             reset_datetime = previous_month.replace(day=target_day_previous_month)
     return reset_datetime
+
+
+def count_minute_without_reading(
+    identifier: str,
+    last_usage: float | None,
+    data_time: datetime,
+    gid: int,
+    channel_num: str,
+) -> tuple[bool, float | None]:
+    """Count a minute in which Emporia sent no reading (channel missing or null).
+
+    Only channels that have reported since setup are counted. The first such minute
+    keeps the last reading (grace, for one-minute API blips); from the next consecutive
+    one the channel has no reading and its power sensor is unavailable.
+    Returns (no_reading, usage to show).
+    """
+    previous = LAST_MINUTE_DATA.get(identifier) or {}
+    if last_usage is None and not previous.get("no_reading"):
+        return False, last_usage
+    count, counted_time = MINUTES_WITHOUT_READING.get(identifier, (0, None))
+    if counted_time != data_time:
+        count += 1
+        MINUTES_WITHOUT_READING[identifier] = (count, data_time)
+    if count <= MINUTES_OF_GRACE:
+        return False, last_usage
+    if count == MINUTES_OF_GRACE + 1 and counted_time != data_time:
+        _LOGGER.info(
+            "No reading from Emporia for device %s channel %s for %s minutes; "
+            "its power sensor is unavailable until a reading arrives",
+            gid,
+            channel_num,
+            count,
+        )
+    return True, None
+
+
+def clear_minutes_without_reading(identifier: str, gid: int, channel_num: str) -> None:
+    """A reading arrived: reset the channel's count of minutes without one."""
+    count, _ = MINUTES_WITHOUT_READING.pop(identifier, (0, None))
+    if count > MINUTES_OF_GRACE:
+        _LOGGER.info(
+            "Device %s channel %s is reporting again after %s minutes without a reading",
+            gid,
+            channel_num,
+            count,
+        )
 
 
 def handle_none_usage(scale: str, identifier: str) -> float | None:

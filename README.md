@@ -3,9 +3,10 @@
 > `master` (which now includes [wirecuttr](https://github.com/wirecuttr)'s V1 stack and #500) plus changes
 > being tested here: power/energy sensors for channels that appear after setup,
 > weirded's upstream PR #499 (no 0.0 W entities for channels that have never reported) rebased onto `master`,
-> CT ports that start reporting after setup being picked up without a reload, and power sensors going unavailable
-> while Emporia reports their channel `has_data: false` (CT unplugged or not reporting; the flag is re-read every
-> 15 minutes; energy sensors are not affected).
+> CT ports that start reporting after setup being picked up without a reload, and 1-minute power sensors going
+> unavailable when Emporia's live data has no reading for the channel for two consecutive minutes (the first
+> minute keeps the last reading; the first new reading brings it back; energy sensors are not affected). See
+> [docs/ct-removal-observations-2026-12-13.md](docs/ct-removal-observations-2026-12-13.md).
 > `pyemvue` is pinned to 0.19.2. Releases are tagged `v<upstream version>-dd.<n>`. All credit for the
 > integration goes to magico13, for the stack to wirecuttr and for #499 to weirded; the fork is kept for
 > personal use until upstream releases these.
