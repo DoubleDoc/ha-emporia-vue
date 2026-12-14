@@ -24,11 +24,35 @@ Devices: an Emporia Vue 3 ("Inverter Vue"), a Vue 2 ("main Vue 2"), a Vue 3 subp
 | Flat fill (value repeated) | 7:22–7:26 PM at 1,998.5 W | 10:27–10:30 PM at 2,025.6 W | ~10:53:45–10:57:53 PM at 1,454 W (not the last real value) | 11:04:26–11:08:34 PM at 84 W |
 | Left the 1-minute data | ~7:27 PM, after 1 null minute | 10:31:09 PM | 10:57:09 PM | 11:08:08 PM |
 | Left the 1-second data | not watched | not watched | 10:57:58 PM | ~11:08:39 PM |
-| **Gone from the app** | after the fill (time not logged) | ~10:31 PM | ~10:58 PM | ~11:08:50 PM |
+| **Gone from the app (live view)** | after the fill (time not logged) | ~10:31 PM | ~10:58 PM | ~11:08:50 PM |
 | **`has_data` → false** | between 8:35 and 9:25 PM (1¼–2 h) | still true at 11:11 PM (44 min) | **10:55:08 PM (1¾ min)** | still true at 11:11 PM (8 min) |
 | Status stream | not running yet | not running yet | nothing | nothing |
 | **HA power** | frozen at 1,998.45 W (dd.8; entity deleted at the 9:42 PM restart) | frozen at 2,025.6 W | **unavailable at 10:57:21 PM** (dd.10) | frozen at 0.17 W |
 | HA energy today | flat fill counted (+0.23 kWh), stopped 7:27:50 PM | flat fill counted (+0.13 kWh), later lowered at a refresh | no energy sensor yet | not checked |
+
+## What Emporia returns at each time scale after a pull
+
+The app's views (live, minute, hour, day, week, month, year) follow Emporia's usage data at the
+matching scale, and each scale drops a port at a different time. "Gone from the app" above is
+the **live view**; at the same moment the hour view still listed the Oven. Usage requested
+from `/v1/customers/devices/usages` at 11:16:33 PM; `has_data` as of 11:19:09 PM.
+
+| | Oven, main port 8 | Inverter port 11 | Inverter port 10 | Inverter port 12 |
+|---|---|---|---|---|
+| Pulled | 11:03 PM | 10:27 PM | 7:22 PM | 10:53 PM |
+| **`has_data`** | **true** | **true** | **false** (since between 8:35 and 9:25 PM) | **false** (since 10:55:08 PM) |
+| Second (live) | absent | absent | absent | absent |
+| Minute | absent | absent | absent | absent |
+| 15 minutes | absent | absent | absent | absent |
+| Hour | **0.0011 kWh** | absent (no usage this hour) | absent | absent |
+| Day | 0.640 kWh | 4.007 kWh | absent | absent |
+| Week | 3.144 kWh | 4.007 kWh | absent | absent |
+| Month | 0.640 kWh | 4.007 kWh | absent | absent |
+| Year | 7.678 kWh | 4.007 kWh | absent | absent |
+
+Ports with `has_data` **true** stay in every scale where they have usage in the current period.
+Ports with `has_data` **false** are gone from every scale, including their usage from earlier
+the same day (whether Emporia keeps that history and only hides it is not known).
 
 ## CT plugged in
 
@@ -54,10 +78,11 @@ Devices: an Emporia Vue 3 ("Inverter Vue"), a Vue 2 ("main Vue 2"), a Vue 3 subp
 ## What held in every case
 
 1. **A pulled CT gets 4–5 minutes of flat fill, then leaves the live data.** That's true on the
-   Vue 3 and the Vue 2, and on the 1-minute and 1-second feeds alike. The app hides the port at
-   that moment, every time.
-2. **`has_data` is inconsistent:** false after 1¾ minutes for port 12, after 1–2 hours for
-   port 10, still true for port 11 after 44 minutes and the Oven after 8 minutes.
+   Vue 3 and the Vue 2, and on the 1-minute and 1-second feeds alike. The app's live view hides
+   the port at that moment, every time; longer views keep it while it has usage in their period.
+2. **`has_data` timing is inconsistent:** false after 1¾ minutes for port 12, after 1–2 hours for
+   port 10, still true for port 11 after 52 minutes and the Oven after 16 minutes (11:19 PM).
+   Once false, the port is gone from every scale of Emporia's usage data.
 3. **A whole device dropping off** shows up in Emporia's `connected` flag within about a minute,
    both in the device status call and in the status stream. `has_data` doesn't change.
 4. **A new CT is detected in about 2 minutes,** and dd.8/dd.10 create its power sensor with no
