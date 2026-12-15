@@ -111,3 +111,27 @@ def test_never_has_minute_usage_marks_mains_legs_and_merged_members():
     assert emporia.never_has_minute_usage(member)
     assert not emporia.never_has_minute_usage(branch)
     assert not emporia.never_has_minute_usage(grid)
+
+
+async def test_refresh_before_the_first_minute_of_the_day_on_a_channel_without_minutes():
+    """A lagging refresh that sees the new day first leaves 0, and it stays 0."""
+    today = datetime(2026, 12, 15, tzinfo=ET)
+    day_id = "7-MainsFromGrid-1D"
+    existing = {day_id: {"usage": 99.38, "reset": datetime(2026, 12, 14, tzinfo=ET)}}
+    updated = {
+        day_id: {
+            "usage": 99.40,
+            "reset": today,
+            "timestamp": datetime(2026, 12, 15, 0, 0, 5, tzinfo=ET),
+        }
+    }
+    emporia.apply_api_update_debounce(updated, existing, "day")
+    emporia.LAST_DAY_DATA.update(updated)
+
+    await emporia.reset_totals_past_boundary(
+        emporia.LAST_DAY_DATA,
+        _minute(datetime(2026, 12, 15, 0, 1, tzinfo=ET)),
+        emporia.check_for_midnight,
+    )
+    assert emporia.LAST_DAY_DATA[day_id]["usage"] == 0
+    assert emporia.LAST_DAY_DATA[day_id]["reset"] == today
