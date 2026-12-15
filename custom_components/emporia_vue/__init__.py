@@ -2354,7 +2354,7 @@ async def parse_flattened_usage_data(
                 CHANNELS_STARTED_REPORTING.add((gid, info_channel.channel_num))
             channel_num = info_channel.channel_num
             channel: VueDeviceChannelUsage | None = flattened_data.get(identifier)
-            if not channel:
+            if not channel and not never_has_minute_usage(info_channel):
                 _LOGGER.info(
                     "Could not find usage info for device %s channel %s",
                     gid,
@@ -2776,6 +2776,19 @@ def apply_api_update_debounce(
                     updated_usage,
                 )
                 updated["usage"] = bounded_usage
+
+
+def never_has_minute_usage(channel: VueDeviceChannel) -> bool:
+    """Return whether Emporia by design sends no usage for this channel.
+
+    The split-phase mains legs carry only voltage, and the member ports of a merged
+    circuit (parent_channel_id Merged_NNN in Emporia's device list) are reported
+    through the merged circuit. Their absence from usage data is not worth logging.
+    """
+    if channel.channel_num in ("Mains_A", "Mains_B", "Mains_C"):
+        return True
+    parent = getattr(channel, "parent_channel_id", None)
+    return isinstance(parent, str) and parent.startswith("Merged_")
 
 
 async def reset_totals_past_boundary(

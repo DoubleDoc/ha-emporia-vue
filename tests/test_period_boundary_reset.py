@@ -98,3 +98,16 @@ async def test_unknown_totals_are_left_alone():
         emporia.check_for_midnight,
     )
     assert emporia.LAST_DAY_DATA["7-MainsFromGrid-1D"]["usage"] is None
+
+
+def test_never_has_minute_usage_marks_mains_legs_and_merged_members():
+    """Only voltage-only legs and merged member ports are exempt from the log line."""
+    leg = VueDeviceChannel(gid=7, name="A", channelNum="Mains_A")
+    member = VueDeviceChannel(gid=7, name="2", channelNum="2")
+    member.parent_channel_id = "Merged_100"
+    branch = VueDeviceChannel(gid=7, name="3", channelNum="3")
+    grid = VueDeviceChannel(gid=7, name="g", channelNum="MainsFromGrid")
+    assert emporia.never_has_minute_usage(leg)
+    assert emporia.never_has_minute_usage(member)
+    assert not emporia.never_has_minute_usage(branch)
+    assert not emporia.never_has_minute_usage(grid)
