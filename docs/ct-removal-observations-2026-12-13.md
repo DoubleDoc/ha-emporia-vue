@@ -145,6 +145,34 @@ Limits:
 In 69 minutes of once-a-minute recording (10:00–11:09 PM, about 60 channels), every port that
 left the live data had a known cause (one of these pulls or blocks).
 
+## Mains CT clamp removed (Vue 2, 2026-12-14)
+
+Live test on the main-panel Vue 2 (dd.94): mains clamp A unplugged about 5:12 PM, plugged back in
+about 5:23 PM (local time). Home Assistant history, once-a-minute updates:
+
+| Time | Mains A voltage | Mains B voltage | Whole-panel power |
+|---|---|---|---|
+| until 5:13:55 PM | identical to B every minute | 121.4-121.8 V | about 5,600-5,900 W |
+| 5:14:55 PM | 121.736 V (last update) | 121.344 V | 3,054 W (one leg) |
+| 5:15:55-5:17:56 PM | no updates (held at 121.736 V) | updating | about 3,000 W |
+| 5:18:56-5:23:56 PM | `unknown` | updating | about 3,000 W |
+| 5:24:56 PM on | identical to B again | updating | back to both legs |
+
+- **The leg's voltage is the signal.** With a mains clamp off, Emporia stops sending that leg's
+  voltage (absent from its voltage data, not zero) while the device stays connected and the other
+  leg keeps reporting. Home Assistant shows the leg's voltage sensor as `unknown` after about 4
+  minutes. `has_data` for the leg stays true, and nothing else goes unavailable.
+- **Whole-panel power drops to one leg about a minute after the pull, with no other marker.**
+  Balance stayed positive (1,920 W), so a "Balance below zero" check would have missed it.
+- On a Vue 2 the two leg voltages are one averaged value and are identical every minute; they
+  differed only while leg A was held.
+- The same leg-voltage loss appeared in earlier leg-A dropouts caused by a bad connection on that
+  leg, so the signal means "this leg's data is lost", not specifically "clamp off".
+- Watching the leg's voltage sensor (for example a Home Assistant alert on `unknown` while the
+  other leg reports) detects it; the integration does not need a change for this.
+
+Caveats: one test, one Vue 2. A Vue 3 with a mains clamp off has not been tested.
+
 ## Emporia's device status stream
 
 Recorded 10:39 PM–12:16 AM (2026-12-13/14) with a separate logger on the same account.
