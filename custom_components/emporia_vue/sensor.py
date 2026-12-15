@@ -443,6 +443,7 @@ class CurrentVueVoltageSensor(
         self._explicit_site_map = site_map
         device_gid: int = coordinator.data[identifier]["device_gid"]
         channel_num: str = coordinator.data[identifier]["channel_num"]
+        self._device_gid = device_gid
         self._device: VueDevice = coordinator.data[identifier]["info"]
         final_channel: VueDeviceChannel | None = None
         if self._device is not None and self._device.channels:
@@ -492,11 +493,15 @@ class CurrentVueVoltageSensor(
 
     @property
     def available(self) -> bool:
-        """Voltage is unavailable while Emporia reports the device not connected."""
+        """Voltage is unavailable while Emporia reports the device not connected.
+
+        Uses the device gid saved at creation: a few minutes into an outage Emporia
+        stops returning the voltage, so this sensor's entry leaves the coordinator
+        data and could no longer name its device.
+        """
         if not super().available:
             return False
-        data = self.coordinator.data.get(self._id) if self.coordinator.data else None
-        return not (data and data.get("device_gid") in DEVICES_DISCONNECTED)
+        return self._device_gid not in DEVICES_DISCONNECTED
 
     @property
     def native_value(self) -> float | None:

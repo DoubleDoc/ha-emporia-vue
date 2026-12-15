@@ -751,6 +751,10 @@ async def test_voltage_is_unavailable_while_the_device_is_disconnected(
         assert sensor.available
         emporia.DEVICES_DISCONNECTED.add(1001)
         assert not sensor.available
+        # A few minutes into an outage Emporia stops returning the voltage, so the
+        # entry leaves the coordinator data; the sensor must stay unavailable.
+        del coord.data["1001-Mains_A-1MIN"]
+        assert not sensor.available
         emporia.DEVICES_DISCONNECTED.discard(1001)
         assert sensor.available
     finally:
