@@ -6,7 +6,7 @@ import calendar
 import logging
 import re
 import time
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime, timedelta, tzinfo
 from functools import partial
 from typing import Any
@@ -1084,6 +1084,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 LAST_DAY_UPDATE = now
                 updated_day_data = await update_sensors(vue, [Scale.DAY.value])
                 _async_sync_channels_that_started_reporting()
+                log_api_refresh(updated_day_data, LAST_DAY_DATA, "day")
                 apply_api_update_debounce(updated_day_data, LAST_DAY_DATA, "day")
                 LAST_DAY_DATA = updated_day_data
             else:
@@ -1116,6 +1117,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                                 "usage"
                             ]  # already in kwh
                             LAST_DAY_INTEGRATED_MINUTE[day_id] = timestamp
+                    # Channels with no minute data (e.g. MainsFromGrid) never reach
+                    # the loop above, so apply the day boundary to every total.
+                    await reset_totals_past_boundary(
+                        LAST_DAY_DATA, LAST_MINUTE_DATA, check_for_midnight
+                    )
             return LAST_DAY_DATA
 
         async def async_update_month_sensors() -> dict:
@@ -1130,6 +1136,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 LAST_MONTH_UPDATE = now
                 updated_month_data = await update_sensors(vue, [Scale.MONTH.value])
                 _async_sync_channels_that_started_reporting()
+                log_api_refresh(updated_month_data, LAST_MONTH_DATA, "month")
                 apply_api_update_debounce(
                     updated_month_data,
                     LAST_MONTH_DATA,
@@ -1170,6 +1177,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                                 "usage"
                             ]  # already in kwh
                             LAST_MONTH_INTEGRATED_MINUTE[month_id] = timestamp
+                    await reset_totals_past_boundary(
+                        LAST_MONTH_DATA, LAST_MINUTE_DATA, check_for_new_month
+                    )
             return LAST_MONTH_DATA
 
         coordinator_1min = None
@@ -2578,11 +2588,12 @@ async def check_for_midnight(timestamp: datetime, device_gid: int, day_id: str):
             # New reset time found
             _LOGGER.info(
                 "Midnight happened recently for id %s! Timestamp is %s, midnight is %s, "
-                "previous reset was %s",
+                "previous reset was %s, total dropped %s",
                 day_id,
                 local_time,
                 local_midnight,
                 last_reset,
+                LAST_DAY_DATA[day_id].get("usage"),
             )
             LAST_DAY_DATA[day_id]["usage"] = 0
             LAST_DAY_DATA[day_id]["reset"] = local_midnight
@@ -2605,11 +2616,12 @@ async def check_for_new_month(timestamp: datetime, device_gid: int, month_id: st
             # New billing cycle started
             _LOGGER.info(
                 "New billing cycle started for id %s! Timestamp is %s, "
-                "current reset is %s, previous reset was %s",
+                "current reset is %s, previous reset was %s, total dropped %s",
                 month_id,
                 local_time,
                 current_reset,
                 last_reset,
+                LAST_MONTH_DATA[month_id].get("usage"),
             )
             LAST_MONTH_DATA[month_id]["usage"] = 0
             LAST_MONTH_DATA[month_id]["reset"] = current_reset
@@ -2764,6 +2776,58 @@ def apply_api_update_debounce(
                     updated_usage,
                 )
                 updated["usage"] = bounded_usage
+
+
+async def reset_totals_past_boundary(
+    period_data: dict[str, Any],
+    minute_data: dict[str, Any],
+    reset_fn: Callable[[datetime, int, str], Awaitable[None]],
+) -> None:
+    """Apply the day or billing-cycle boundary to every total, not only metered ones.
+
+    The boundary is judged from the newest minute timestamp Emporia has sent, not
+    Home Assistant's clock, so a total resets exactly when Emporia's data has moved
+    into the new period. Without minute data nothing is reset here; the next API
+    refresh carries the new period.
+    """
+    if not period_data or not minute_data:
+        return
+    timestamps = [
+        data["timestamp"]
+        for data in minute_data.values()
+        if data and data.get("timestamp") is not None
+    ]
+    if not timestamps:
+        return
+    latest = max(timestamps)
+    for period_id, entry in list(period_data.items()):
+        if not entry or entry.get("usage") is None or entry.get("reset") is None:
+            continue
+        await reset_fn(latest, int(period_id.split("-")[0]), period_id)
+
+
+def log_api_refresh(
+    updated_data: dict[str, Any],
+    existing_data: dict[str, Any],
+    scale_name: str,
+) -> None:
+    """Log each total the API refresh changes, before any debounce is applied."""
+    if not _LOGGER.isEnabledFor(logging.DEBUG) or not updated_data:
+        return
+    for identifier, updated in updated_data.items():
+        new_usage = updated.get("usage") if updated else None
+        existing = (existing_data or {}).get(identifier)
+        old_usage = existing.get("usage") if existing else None
+        if new_usage == old_usage:
+            continue
+        _LOGGER.debug(
+            "%s API refresh for %s: held %s, API %s, period start %s",
+            scale_name.capitalize(),
+            identifier,
+            old_usage,
+            new_usage,
+            updated.get("reset") if updated else None,
+        )
 
 
 def should_integrate_sample(data: dict[str, Any]) -> bool:
