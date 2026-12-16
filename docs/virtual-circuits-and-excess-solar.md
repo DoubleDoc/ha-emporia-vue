@@ -71,4 +71,4 @@ sessions; that is expected.
 | day/month totals (the integration copies them every 15/30 minutes) | integrating minutes between those refreshes |
 | which Vues are excess-solar monitors, and each load's setting | the switches that show and change those settings |
 | session data for the EV charger, and when it is cleared | the sensors that show it |
-| a device's `connected` status | power (and, from 0.13.1-dd.92, voltage) unavailable while not connected |
+| a device's `connected` status | shown for plugs and chargers; power and voltage sensors don't use it (from 0.13.1-dd.100) |

@@ -306,3 +306,13 @@ Added in 0.13.1-dd.92:
   Assistant must have stored it first).
 
 Caveats: one installation, one evening, four pulls, two plug-ins, two device blocks. Not a rule.
+
+Changed in 0.13.1-dd.100:
+
+- The device `connected` rule from dd.91 (power) and dd.92 (voltage) is removed. It reacted to every
+  short drop: on 2026-12-15 an EV charger was reported not connected for 19 seconds (9:34:35 to
+  9:34:54 PM), which left a gap in its power history. Power still goes unavailable after two
+  consecutive minutes without a reading, so an offline device shows up a few minutes later than
+  with the flag, after Emporia's flat fill. Voltage follows Emporia's data again and becomes
+  "unknown" when Emporia stops sending it. The charger's own status and controls keep upstream's
+  offline handling.

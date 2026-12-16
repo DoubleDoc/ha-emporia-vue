@@ -725,37 +725,3 @@ async def test_power_sensor_added_for_channel_appearing_later(
     for cb in listeners:
         cb()
     assert len(power_ids()) == 2
-
-
-async def test_voltage_is_unavailable_while_the_device_is_disconnected(
-    hass: HomeAssistant, split_phase_devices: dict[int, VueDevice]
-) -> None:
-    import custom_components.emporia_vue as emporia
-
-    home_vue = split_phase_devices[1001]
-    coord = MagicMock()
-    coord.last_update_success = True
-    coord.data = {
-        "1001-Mains_A-1MIN": {
-            "scale": "1MIN",
-            "device_gid": 1001,
-            "channel_num": "Mains_A",
-            "info": home_vue,
-            "usage": None,
-            "voltage": 120.4,
-        }
-    }
-    sensor = CurrentVueVoltageSensor(coord, "1001-Mains_A-1MIN")
-    emporia.DEVICES_DISCONNECTED.clear()
-    try:
-        assert sensor.available
-        emporia.DEVICES_DISCONNECTED.add(1001)
-        assert not sensor.available
-        # A few minutes into an outage Emporia stops returning the voltage, so the
-        # entry leaves the coordinator data; the sensor must stay unavailable.
-        del coord.data["1001-Mains_A-1MIN"]
-        assert not sensor.available
-        emporia.DEVICES_DISCONNECTED.discard(1001)
-        assert sensor.available
-    finally:
-        emporia.DEVICES_DISCONNECTED.clear()

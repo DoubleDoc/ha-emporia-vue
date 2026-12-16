@@ -81,7 +81,6 @@ def _reset_globals():
     emporia.LAST_DAY_DATA.clear()
     emporia.LAST_MONTH_DATA.clear()
     emporia.MINUTES_WITHOUT_READING.clear()
-    emporia.DEVICES_DISCONNECTED.clear()
     emporia.SILENT_AT_START.clear()
     yield
     emporia.DEVICE_INFORMATION.clear()
@@ -89,7 +88,6 @@ def _reset_globals():
     emporia.LAST_DAY_DATA.clear()
     emporia.LAST_MONTH_DATA.clear()
     emporia.MINUTES_WITHOUT_READING.clear()
-    emporia.DEVICES_DISCONNECTED.clear()
     emporia.SILENT_AT_START.clear()
 
 
@@ -578,17 +576,6 @@ async def test_power_goes_unavailable_and_energy_stays_when_emporia_sends_no_rea
         assert float(hass.states.get(power).state) == 1500.0
 
 
-def test_apply_device_connectivity_uses_only_explicit_reports():
-    emporia.DEVICE_INFORMATION[1] = _panel(1, "1,2,3")
-    assert not emporia.apply_device_connectivity([{"device_gid": 1}])  # no flag
-    assert not emporia.apply_device_connectivity([{"device_gid": 99, "connected": False}])
-    assert emporia.apply_device_connectivity([{"device_gid": 1, "connected": False}])
-    assert 1 in emporia.DEVICES_DISCONNECTED
-    assert not emporia.apply_device_connectivity([{"device_gid": 1, "connected": False}])
-    assert emporia.apply_device_connectivity([{"device_gid": "1", "connected": True}])
-    assert 1 not in emporia.DEVICES_DISCONNECTED
-
-
 def _entry(hass: HomeAssistant) -> MockConfigEntry:
     entry = MockConfigEntry(
         domain=DOMAIN,
@@ -604,51 +591,23 @@ def _entry(hass: HomeAssistant) -> MockConfigEntry:
     return entry
 
 
-async def test_power_is_unavailable_at_once_while_the_device_is_disconnected(
+async def test_power_stays_available_when_emporia_briefly_reports_a_disconnect(
     hass: HomeAssistant,
 ):
+    """The connected flag alone doesn't make power unavailable; missing readings do."""
     entry = _entry(hass)
     vue = fake_vue()
     with patch_login(), patch_no_stream(), patch.object(emporia, "PyEmVue", return_value=vue):
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done(wait_background_tasks=True)
-        assert hass.states.get(POWER_SENSOR).state not in ("unavailable", "unknown")
-        minute = hass.data[DOMAIN][entry.entry_id]["coordinator_1min"]
+        before = hass.states.get(POWER_SENSOR).state
+        assert before not in ("unavailable", "unknown")
 
-        # Emporia reports the device offline: power unavailable with no grace minute,
-        # although the minute data still carries a (flat-filled) value.
-        assert emporia.apply_device_connectivity([{"device_gid": 1, "connected": False}])
-        minute.async_update_listeners()
+        for device in emporia.DEVICE_INFORMATION.values():
+            device.connected = False
+        hass.data[DOMAIN][entry.entry_id]["coordinator_1min"].async_update_listeners()
         await hass.async_block_till_done()
-        assert hass.states.get(POWER_SENSOR).state == "unavailable"
-
-        assert emporia.apply_device_connectivity([{"device_gid": 1, "connected": True}])
-        minute.async_update_listeners()
-        await hass.async_block_till_done()
-        assert hass.states.get(POWER_SENSOR).state not in ("unavailable", "unknown")
-
-
-async def test_status_poll_reads_monitor_connectivity_without_trusting_defaults():
-    emporia.DEVICE_INFORMATION[1] = _panel(1, "1,2,3")
-    emporia.DEVICE_INFORMATION[2] = _panel(2, "1,2,3")
-    # The status reply names device 1 only; device 2 keeps no report (not offline).
-    reply = {"devices_connected": [{"device_gid": 1, "connected": False}]}
-    probes = []
-    for known in emporia.DEVICE_INFORMATION.values():
-        probe = __import__("copy").copy(known)
-        probe.connected = None
-        probes.append(probe)
-    from pyemvue.device import parse_device_status
-
-    parse_device_status(reply, probes)
-    emporia.apply_device_connectivity(
-        [
-            {"device_gid": p.device_gid, "connected": p.connected}
-            for p in probes
-            if p.connected is not None
-        ]
-    )
-    assert emporia.DEVICES_DISCONNECTED == {1}
+        assert hass.states.get(POWER_SENSOR).state == before
 
 
 async def test_a_pulled_ct_keeps_its_power_sensor_across_a_restart(hass: HomeAssistant):

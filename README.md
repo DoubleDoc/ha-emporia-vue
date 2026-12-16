@@ -5,9 +5,8 @@
 > weirded's upstream PR #499 (no 0.0 W entities for channels that have never reported) rebased onto `master`,
 > CT ports that start reporting after setup being picked up without a reload, and 1-minute power sensors going
 > unavailable when Emporia's live data has no reading for the channel for two consecutive minutes (the first
-> minute keeps the last reading; the first new reading brings it back), at once while Emporia reports the device
-> not connected, and kept (unavailable) across a restart while a CT is out. Mains voltages are unavailable while
-> the device is not connected. Energy sensors keep their value across a restart while Emporia has none. Notes on virtual
+> minute keeps the last reading; the first new reading brings it back), and kept (unavailable) across a restart
+> while a CT is out. Energy sensors keep their value across a restart while Emporia has none. Notes on virtual
 > circuits and excess-solar switches: `docs/virtual-circuits-and-excess-solar.md`. See
 > [docs/ct-removal-observations-2026-12-13.md](docs/ct-removal-observations-2026-12-13.md).
 > `pyemvue` is pinned to 0.19.2. Releases are tagged `v<upstream version>-dd.<n>`. All credit for the

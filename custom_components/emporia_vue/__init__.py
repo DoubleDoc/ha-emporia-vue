@@ -1,7 +1,6 @@
 """The Emporia Vue integration."""
 
 import asyncio
-import copy
 import calendar
 import logging
 import re
@@ -114,9 +113,6 @@ LAST_HAS_DATA_REFRESH: datetime | None = None
 # the channel's power sensor is unavailable until a reading arrives.
 MINUTES_WITHOUT_READING: dict[str, tuple[int, datetime]] = {}
 MINUTES_OF_GRACE = 1
-# Devices Emporia currently reports as not connected (device status call or stream).
-# Their minute power sensors are unavailable while here. Only explicit reports count.
-DEVICES_DISCONNECTED: set[int] = set()
 # Minute channel identifiers whose power sensor existed before this start but which
 # had no reading at setup: their power sensor is created and starts unavailable.
 SILENT_AT_START: set[str] = set()
@@ -750,33 +746,6 @@ def keep_known_power_channels(
             )
 
 
-def apply_device_connectivity(items: list[dict[str, Any]] | None) -> bool:
-    """Record Emporia's connected flag for known devices. Returns True on a change."""
-    changed = False
-    for item in items or []:
-        if not isinstance(item, dict) or "connected" not in item:
-            continue
-        try:
-            gid = int(item.get("device_gid") or item.get("deviceGid") or 0)
-        except (TypeError, ValueError):
-            continue
-        if gid not in DEVICE_INFORMATION:
-            continue
-        if item["connected"] is False and gid not in DEVICES_DISCONNECTED:
-            DEVICES_DISCONNECTED.add(gid)
-            changed = True
-            _LOGGER.info(
-                "Emporia reports device %s is not connected; its power sensors are "
-                "unavailable until it reconnects",
-                gid,
-            )
-        elif item["connected"] is True and gid in DEVICES_DISCONNECTED:
-            DEVICES_DISCONNECTED.discard(gid)
-            changed = True
-            _LOGGER.info("Emporia reports device %s is connected again", gid)
-    return changed
-
-
 def async_prune_stale_devices(
     hass: HomeAssistant,
     entry: ConfigEntry,
@@ -930,7 +899,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     LAST_MONTH_INTEGRATED_MINUTE.clear()
     CHANNELS_STARTED_REPORTING.clear()
     MINUTES_WITHOUT_READING.clear()
-    DEVICES_DISCONNECTED.clear()
     SILENT_AT_START.clear()
     KNOWN_ENERGY_IDS.clear()
     global LAST_HAS_DATA_REFRESH
@@ -1272,22 +1240,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 outlets: list[OutletDevice]
                 chargers: list[EVSEDevice]
 
-                probes = []
-                for known_device in DEVICE_INFORMATION.values():
-                    probe = copy.copy(known_device)
-                    probe.connected = None
-                    probes.append(probe)
                 outlets, chargers = await hass.async_add_executor_job(
-                    vue.get_devices_status, probes
+                    vue.get_devices_status
                 )
-                if apply_device_connectivity(
-                    [
-                        {"device_gid": probe.device_gid, "connected": probe.connected}
-                        for probe in probes
-                        if probe.connected is not None
-                    ]
-                ) and coordinator_1min is not None:
-                    coordinator_1min.async_update_listeners()
 
                 excess_monitors = None
                 excess_solar_by_device_id: dict[str, Any] = {}
@@ -1492,11 +1447,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
                 async def _async_handle_stream_delta(delta: DeviceStatusDelta) -> None:
                     """Handle incoming SSE status delta and update coordinator and registry."""
-                    # Monitors' connected flag drives their power sensors' availability.
-                    if apply_device_connectivity(delta.devices_connected) and (
-                        coordinator_1min is not None
-                    ):
-                        coordinator_1min.async_update_listeners()
                     if coordinator_device_status is not None:
                         if not coordinator_device_status.data:
                             coordinator_device_status.data = {}
