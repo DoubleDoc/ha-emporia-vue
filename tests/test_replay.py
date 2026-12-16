@@ -68,9 +68,8 @@ async def test_sample(hass: HomeAssistant, freezer) -> None:
 
 
 # Failures the checker reports today. Each must keep failing until its cause is fixed.
-CHARGER = "charger switch and current limit stay available when the status requests fail"
 STARTUP = "no sensor starts until the status request works; a refused plug command shows"
-KNOWN = dict.fromkeys((0, 3, 4, 6, 8, 11, 15, 16, 21), CHARGER) | {5: STARTUP, 12: STARTUP}
+KNOWN = {5: STARTUP, 12: STARTUP}
 
 
 @pytest.mark.parametrize(
