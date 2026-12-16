@@ -15,14 +15,19 @@ VOLTAGE = "sensor.emporia_vue.voltage."
 ENERGY = ("sensor.emporia_vue.1D.", "sensor.emporia_vue.1MON.")
 
 
+def _number(name: str) -> str:
+    """Return the circuit number for a name in either of Emporia's two services."""
+    return "1,2,3" if name == "Mains" else name.removeprefix("Branch_")
+
+
 def _channels(devices: Any) -> Iterator[tuple[str, Any]]:
     """Yield (device-channel, value) as Emporia sent it, at every level."""
     for device in devices or []:
         usages = device.get("channel_usages", device.get("channelUsages")) or []
         gid = device.get("device_gid", device.get("deviceGid"))
         for usage in usages:
-            number = usage.get("channel_id", usage.get("channelNum"))
-            yield f"{gid}-{'1,2,3' if number == 'Mains' else number}", usage.get("usage")
+            number = _number(usage.get("channel_id", usage.get("channelNum")))
+            yield f"{gid}-{number}", usage.get("usage")
             yield from _channels(usage.get("nested_devices", usage.get("nestedDevices")))
 
 

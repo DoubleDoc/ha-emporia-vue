@@ -34,7 +34,7 @@ def _device(
 
 DEVICES = {
     "devices": [
-        *(_device(gid, ("Mains", "Mains_A", "Mains_B", "1", "2"), "VUE003") for gid in GIDS),
+        *(_device(gid, ("Mains", "Mains_A", "Mains_B", "Branch_1", "Branch_2"), "VUE003") for gid in GIDS),
         _device(CHARGER, (), "VVDN01", "EV_CHARGER"),
     ]
 }
@@ -81,7 +81,7 @@ def sample(minutes: int = 45) -> list[dict[str, Any]]:
             ("DAY", "KILOWATT_HOURS", lambda n, d=day_minutes: 0.01 * n * d),
             ("MONTH", "KILOWATT_HOURS", lambda n, m=minute: 5.0 * n + 0.01 * n * m),
         ):
-            names = ("Mains_A", "Mains_B") if unit == "VOLTAGE" else ("Mains", "1", "2")
+            names = ("Mains_A", "Mains_B") if unit == "VOLTAGE" else ("Mains", "Branch_1", "Branch_2")
             answer = {
                 "instant": at.isoformat(), "scale": scale, "energy_unit": unit,
                 "device_usages": [
