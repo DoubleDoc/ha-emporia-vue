@@ -5,6 +5,7 @@ import json
 import random
 from typing import Any
 
+MIDNIGHT = "05:00"  # UTC, in America/New_York in winter
 KINDS = (
     "power_fails",
     "voltage_fails",
@@ -20,7 +21,27 @@ KINDS = (
     "status_fails",
     "details_fail",
     "restart",
+    # Every call to Emporia fails this way:
+    "no_connection",
+    "server_error",
+    "too_many_requests",
+    "login_refused",
+    "web_page",
+    # The minute readings only:
+    "cut_off",
+    "slow",
+    "negative",
+    "huge",
 )
+EVERY_CALL = {
+    "no_connection": ({"error": "ConnectTimeout"},),
+    "server_error": tuple({"status": code, "raw": "error"} for code in (500, 502, 503)),
+    "too_many_requests": ({"status": 429, "raw": "error"},),
+    "login_refused": ({"status": 401, "raw": "error"},),
+    "web_page": ({"status": 200, "raw": "<html>Down for maintenance</html>"},),
+}
+# Where a failure starts: at random, or just before one of these moments.
+PLACES = ("any", "any", "midnight", "restart", "command")
 
 
 def _is(event: dict[str, Any], scale: str, unit: str | None = None) -> bool:
@@ -76,22 +97,42 @@ def fabricate(
     changed = copy.deepcopy(events)
     requests = [e for e in changed if e["e"] == "request"]
     polls = [e for e in requests if _is(e, "MINUTE", "KILOWATT_HOURS")]
+    commands = [e["at"] for e in requests if e["method"] != "GET"]
+    midnights = [e["at"] for e in polls if e["t"][11:16] == MIDNIGHT]
     log = []
     extra: list[dict[str, Any]] = []
     for _ in range(count):
         kind = chance.choice(KINDS)
         start = chance.randrange(5, len(polls) - 8)
         length = chance.randint(1, 5)
+        place = chance.choice(PLACES)
+        moments = {"midnight": midnights, "command": commands}.get(place)
+        if moments:
+            moment = chance.choice(moments)
+            later = [n for n, poll in enumerate(polls) if poll["at"] > moment]
+            # A failure at midnight starts up to two polls early, one at a command after it.
+            early = chance.randint(1, 3) if place == "midnight" else 0
+            start = max(5, min((later or [start])[0] - early, len(polls) - 8))
         first = polls[start]["at"] - 5
         last = polls[start + length]["at"] - 5
         hit = [e for e in requests if first <= e["at"] < last]
-        log.append(f"{polls[start]['t'][:16]} {kind} for {length} polls")
+        log.append(f"{polls[start]['t'][:16]} {kind} for {length} polls ({place})")
+        if place == "restart" and kind != "restart":
+            middle = polls[start + length // 2]
+            extra.append({"t": middle["t"], "at": middle["at"] - 1, "e": "setup"})
+        if kind in EVERY_CALL:
+            extra.append(
+                {"t": polls[start]["t"], "at": first, "until": last, "e": "outage"}
+                | {"fabricated": True}
+                | chance.choice(EVERY_CALL[kind])
+            )
+            continue
         if kind == "restart":
             extra.append(
                 {"t": polls[start]["t"], "at": polls[start]["at"] - 1, "e": "setup"}
             )
             continue
-        if kind in ("power_fails", "both_fail", "power_empty", "totals_fail"):
+        if kind in ("power_fails", "both_fail", "power_empty", "totals_fail", "cut_off"):
             extra += _older_service_failing(hit)
         target = None
         previous = None
@@ -115,7 +156,18 @@ def fabricate(
                 devices = event["answer"].get("device_usages")
                 if not devices:
                     continue
-                if kind == "device_missing":
+                if power and kind in ("cut_off", "slow"):
+                    whole = json.dumps(event["answer"])
+                    if kind == "cut_off":
+                        event["raw"] = whole[: len(whole) // 2]
+                        del event["answer"]
+                    else:
+                        event["slow"] = 12
+                    event["fabricated"] = True
+                elif power and kind in ("negative", "huge"):
+                    target = target or _pick(chance, devices, legs=False)
+                    _set(devices, target, -0.5 if kind == "negative" else 1000.0)
+                elif kind == "device_missing":
                     target = target or chance.choice(devices)["device_gid"]
                     event["answer"]["device_usages"] = [
                         d for d in devices if d["device_gid"] != target
@@ -154,6 +206,13 @@ def _pick(chance: random.Random, devices: list[dict], *, legs: bool) -> tuple[An
         if usage["channel_id"].startswith("Mains_") == legs
     ]
     return chance.choice(options) if options else (None, "")
+
+
+def _set(devices: list[dict], target: tuple[Any, str], value: float) -> None:
+    for device in devices:
+        for usage in device["channel_usages"]:
+            if (device["device_gid"], usage["channel_id"]) == target:
+                usage["usage"] = value
 
 
 def _drop(devices: list[dict], target: tuple[Any, str], *, null: bool) -> None:

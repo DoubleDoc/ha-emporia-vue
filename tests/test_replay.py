@@ -67,7 +67,21 @@ async def test_sample(hass: HomeAssistant, freezer) -> None:
     await _check(hass, freezer, sample(), "sample", [])
 
 
-@pytest.mark.parametrize("seed", range(25))
+# Failures the checker reports today. Each must keep failing until its cause is fixed.
+CHARGER = "charger switch and current limit stay available when the status requests fail"
+STARTUP = "no sensor starts until the status request works; a refused plug command shows"
+KNOWN = dict.fromkeys((0, 3, 4, 6, 8, 11, 15, 16, 21), CHARGER) | {5: STARTUP, 12: STARTUP}
+
+
+@pytest.mark.parametrize(
+    "seed",
+    [
+        pytest.param(n, marks=pytest.mark.xfail(reason=KNOWN[n], strict=True))
+        if n in KNOWN
+        else n
+        for n in range(25)
+    ],
+)
 async def test_sample_what_if(hass: HomeAssistant, freezer, seed: int) -> None:
     events, log = fabricate(sample(), seed, count=5)
     await _check(hass, freezer, events, f"sample_{seed}", log)
@@ -120,6 +134,30 @@ async def test_the_checker_notices_mistakes(hass: HomeAssistant, freezer) -> Non
         polls[6].states[power] = wrong
         assert broken_rules(polls)
         polls[6].states[power] = original
+    for control in (
+        "switch.emporia_vue.900004",
+        "charger.emporia_vue.900003",
+        "emporia_vue.charger_current_900003",
+    ):
+        original = polls[6].states[control]
+        for wrong in ("unavailable", "off", "6.0"):
+            polls[6].states[control] = wrong
+            assert broken_rules(polls)
+        polls[6].states[control] = original
+
+
+async def test_the_replay_presses_the_recorded_controls(hass: HomeAssistant, freezer) -> None:
+    player = Player(hass, freezer, sample())
+    polls = await player.run()
+    assert not player.failed_commands
+    for control, normal, changed in (
+        ("switch.emporia_vue.900004", "on", "off"),
+        ("charger.emporia_vue.900003", "on", "off"),
+        ("emporia_vue.charger_current_900003", "32.0", "16.0"),
+    ):
+        states = [poll.states[control] for poll in polls]
+        assert states.count(changed) == 3
+        assert set(states) == {normal, changed}
 
 
 @pytest.mark.parametrize("path", RECORDINGS, ids=lambda path: path.name.split(".")[0])

@@ -1,10 +1,12 @@
 """A small invented house, so the replay tests need nobody's data."""
 
+import copy
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 GIDS = (900001, 900002)
 CHARGER = 900003
+PLUG = 900004
 
 
 def _device(
@@ -36,8 +38,37 @@ DEVICES = {
     "devices": [
         *(_device(gid, ("Mains", "Mains_A", "Mains_B", "Branch_1", "Branch_2"), "VUE003") for gid in GIDS),
         _device(CHARGER, (), "VVDN01", "EV_CHARGER"),
+        _device(PLUG, (), "SSO001", "OUTLET"),
     ]
 }
+def _status(minute: int) -> dict[str, Any]:
+    """Return the state after the commands in COMMANDS."""
+    answer = copy.deepcopy(STATUS)
+    answer["outlets"][0]["outlet_on"] = not 12 <= minute < 15
+    answer["evses"][0]["charging_rate"] = 16 if 25 <= minute < 28 else 32
+    if 31 <= minute < 34:
+        answer["evses"][0]["charger_status"] = "CONNECTED_OFF"
+    return answer
+
+
+# Minute, service, path and body of each command; it takes effect in the next minute.
+COMMANDS = (
+    *(
+        (minute, "PUT", "legacy", "devices/outlet",
+         {"deviceGid": PLUG, "outletOn": on, "loadGid": PLUG, "deviceId": f"ID{PLUG}"})
+        for minute, on in ((11, False), (14, True))
+    ),
+    *(
+        (minute, "PUT", "v1", "devices/evses/settings",
+         {"settings": [{"device_id": f"ID{CHARGER}", "charge_rate_amps": amps}]})
+        for minute, amps in ((24, 16), (27, 32))
+    ),
+    *(
+        (minute, "POST", "v1", "customers/evse/control",
+         {"device_id": f"ID{CHARGER}", "command": command})
+        for minute, command in ((30, "TURN_OFF"), (33, "TURN_ON"))
+    ),
+)
 STATUS = {
     "evses": [
         {
@@ -50,7 +81,15 @@ STATUS = {
             "max_charging_rate": 48,
         }
     ],
-    "outlets": [],
+    "outlets": [
+        {
+            "device_gid": PLUG,
+            "device_id": f"ID{PLUG}",
+            "load_gid": PLUG,
+            "connected": True,
+            "outlet_on": True,
+        }
+    ],
     "monitors": [],
     "devices_connected": [],
 }
@@ -69,6 +108,22 @@ def sample(minutes: int = 45) -> list[dict[str, Any]]:
             {"t": at.isoformat(), "at": at.timestamp(), "e": "request", "api": api,
              "method": "GET", "path": path, "query": query or {}, "seconds": 0.2,
              "status": 200, "answer": answer}
+        )
+
+    def details(at: datetime, minute: int) -> None:
+        request(
+            at,
+            "customers/evse/control",
+            {
+                "status": {
+                    "charger_status": _status(minute)["evses"][0]["charger_status"]
+                },
+                "session_active": True,
+                "energy_delivered": 1 + minute / 10, "cost": minute / 100,
+                "charging_rate_amps": 30, "charging_rate_kw": 7.2,
+                "plug_in": start.isoformat(),
+            },
+            {"device_id": f"ID{CHARGER}"},
         )
 
     for minute in range(minutes):
@@ -98,26 +153,23 @@ def sample(minutes: int = 45) -> list[dict[str, Any]]:
                 ],
             }
             query = {
-                "device_gids": ",".join(map(str, (*GIDS, CHARGER))),
+                "device_gids": ",".join(map(str, (*GIDS, CHARGER, PLUG))),
                 "instant": at.isoformat(), "scale": scale, "energy_unit": unit,
             }
             if scale == "MINUTE" or minute % 5 == 0:
                 request(at, "customers/devices/usages", answer, query)
-        request(at, "customers/devices/status", STATUS)
+        request(at, "customers/devices/status", _status(minute))
         request(at, "customers/excess-generation", {"monitors": [], "unavailable_monitors": []})
-        request(
-            at,
-            "customers/evse/control",
-            {
-                "status": {"charger_status": "CHARGING"}, "session_active": True,
-                "energy_delivered": 1 + minute / 10, "cost": minute / 100,
-                "charging_rate_amps": 30, "charging_rate_kw": 7.2,
-                "plug_in": start.isoformat(),
-            },
-            {"device_id": f"ID{CHARGER}"},
-        )
+        details(at, minute)
         if minute % 10 == 0:
             request(at, "customers/devices", DEVICES)
             request(at, "customers/devices", {"devices": []}, api="legacy")
             request(at, "customers/sites", {"sites": []})
+    for minute, method, api, path, body in COMMANDS:
+        at = start + timedelta(minutes=minute, seconds=30)
+        if minute < minutes:
+            request(at, path, body if api == "legacy" else {"success": [], "error": []}, api=api)
+            events[-1] |= {"method": method, "body": body}
+            request(at + timedelta(seconds=1), "customers/devices/status", _status(minute + 1))
+            details(at + timedelta(seconds=1), minute + 1)
     return sorted(events, key=lambda event: event["at"])

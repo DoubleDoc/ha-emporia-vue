@@ -10,6 +10,7 @@ from typing import Any
 from unittest.mock import patch
 from urllib.parse import parse_qsl
 
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
 from pyemvue import PyEmVue
@@ -36,6 +37,10 @@ COORDINATORS = (
 )
 
 
+def _dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
 @dataclass
 class Poll:
     """One minute of a replay: what was asked and answered, and the result."""
@@ -44,6 +49,8 @@ class Poll:
     served: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
     states: dict[str, str] = field(default_factory=dict)
     restarted: bool = False
+    # What Emporia reported about plugs and chargers, in order; None is a failed request.
+    reports: list[tuple[str, Any, datetime]] = field(default_factory=list)
 
 
 class _ReplayAuth(Auth):
@@ -108,6 +115,7 @@ class Player:
         self.events = events
         self.answers = Answers(events)
         self.polls: list[Poll] = []
+        self.failed_commands: list[str] = []
         self._poll = Poll(datetime.now(UTC))
         self.entry = MockConfigEntry(
             domain=DOMAIN,
@@ -132,6 +140,13 @@ class Player:
             # Fails like a network would, and the run is reported as incomplete.
             raise requests.ConnectionError("no recorded answer") from err
         self._poll.served.append((key, event))
+        usable = event.get("status") == 200 and isinstance(event.get("answer"), dict)
+        if base.endswith("devices/status"):
+            self._poll.reports.append(("status", event["answer"] if usable else None, datetime.now(UTC)))
+        elif base == "devices/outlet" and usable:
+            self._poll.reports.append(("command", event["answer"], datetime.now(UTC)))
+        if "slow" in event:
+            self.freezer.tick(event["slow"])
         if "error" in event:
             kind = getattr(requests, event["error"], requests.ConnectionError)
             raise kind("recorded failure")
@@ -139,7 +154,9 @@ class Player:
         response.status_code = event["status"]
         response.url = base
         body = event.get("answer")
-        if body is None:
+        if "raw" in event:
+            response._content = event["raw"].encode()
+        elif body is None:
             response._content = b"<not json>"
         else:
             response._content = b"" if body == "" else json.dumps(body).encode()
@@ -154,7 +171,17 @@ class Player:
             return True
 
         restarts = [e["at"] for e in self.events if e["e"] == "setup"]
-        stream = [e for e in self.events if e["e"] == "stream"]
+        between = [
+            e
+            for e in self.events
+            if e["e"] == "stream" or (e["e"] == "request" and e["method"] != "GET")
+        ]
+        self._gids = {
+            device.get("device_id"): device.get("device_gid")
+            for event in self.events
+            if event["e"] == "request" and event["path"] == "customers/devices"
+            for device in _dict(event.get("answer")).get("devices") or []
+        }
         times = [e["at"] for e in self.events if e["e"] == "request"]
         now, end = times[0], times[-1]
         # Keep step with the recording's own minute polls.
@@ -187,15 +214,22 @@ class Player:
             for at in polls[1:]:
                 if at > end:
                     break
-                due_stream = [e for e in stream if now < e["at"] <= at]
-                for event in due_stream:
+                self._poll = Poll(datetime.fromtimestamp(at, UTC))
+                for event in [e for e in between if now < e["at"] <= at]:
                     self.freezer.move_to(datetime.fromtimestamp(event["at"], UTC))
-                    _ReplayStream.current.deliver(event)
+                    if event["e"] == "request":
+                        await self._press(event)
+                    elif _ReplayStream.current is not None:
+                        if event["kind"] == "message":
+                            self._poll.reports.append(("stream", event.get("answer"), datetime.now(UTC)))
+                        _ReplayStream.current.deliver(event)
                     await self.hass.async_block_till_done()
                 restart = any(now < moment <= at for moment in restarts)
+                # A start that failed is tried again, as Home Assistant does.
+                restart = restart or self.entry.state is not ConfigEntryState.LOADED
                 now = at
                 self.freezer.move_to(datetime.fromtimestamp(now, UTC))
-                self._poll = Poll(datetime.now(UTC), restarted=restart)
+                self._poll.restarted = restart
                 if restart:
                     await self._restart()
                 else:
@@ -207,6 +241,35 @@ class Player:
             await self.hass.async_block_till_done()
         return self.polls
 
+    async def _press(self, event: dict[str, Any]) -> None:
+        """Use the control in Home Assistant that sent this recorded command."""
+        body = event.get("body") or {}
+        gid = body.get("deviceGid") or self._gids.get(body.get("device_id"))
+        domain, data = "switch", {}
+        if event["path"] == "devices/outlet":
+            name, turn_on = f"switch.emporia_vue.{gid}", body["outletOn"]
+        elif event["path"] == "customers/evse/control":
+            name, turn_on = f"charger.emporia_vue.{gid}", body["command"] == "TURN_ON"
+        elif event["path"] == "devices/evses/settings":
+            setting = body["settings"][0]
+            gid = self._gids.get(setting["device_id"])
+            domain, name = "number", f"emporia_vue.charger_current_{gid}"
+            data, turn_on = {"value": setting["charge_rate_amps"]}, None
+        elif event["path"] == "customers/energy-monitor/excess-generation":
+            load = body["loads"][-1]  # the integration puts the changed one last
+            name, turn_on = f"emporia_vue.excess_solar_{gid}_{load['load_gid']}", load["enabled"]
+        else:
+            return
+        entity = er.async_get(self.hass).async_get_entity_id(domain, DOMAIN, name)
+        assert entity is not None, f"no {domain} for a recorded command: {name}"
+        service = {None: "set_value", True: "turn_on", False: "turn_off"}[turn_on]
+        try:
+            await self.hass.services.async_call(
+                domain, service, {"entity_id": entity, **data}, blocking=True
+            )
+        except Exception as err:  # noqa: BLE001 - a failed command is a result, too
+            self.failed_commands.append(f"{event['t'][:19]} {service} {name}: {err!r}")
+
     async def _refresh(self) -> None:
         data = self.hass.data[DOMAIN][self.entry.entry_id]
         for name in COORDINATORS:
@@ -215,7 +278,8 @@ class Player:
         await self.hass.async_block_till_done()
 
     async def _restart(self) -> None:
-        assert await self.hass.config_entries.async_unload(self.entry.entry_id)
+        if self.entry.state in (ConfigEntryState.LOADED, ConfigEntryState.SETUP_RETRY):
+            assert await self.hass.config_entries.async_unload(self.entry.entry_id)
         await self.hass.async_block_till_done()
         emporia.LAST_MINUTE_DATA = {}
         emporia.LAST_DAY_DATA = {}

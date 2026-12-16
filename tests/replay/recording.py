@@ -66,10 +66,14 @@ class Answers:
                     event["api"], event["method"], event["path"], event["query"], event.get("body")
                 )
                 insort(self._by_key.setdefault(key, []), (event["at"], number, event))
+        self._outages = [event for event in events if event["e"] == "outage"]
         self.missing: list[str] = []
 
     def find(self, key: str, at: float) -> dict[str, Any]:
         """Return the closest answer not served yet; never an unrelated one."""
+        for outage in self._outages:
+            if outage["at"] <= at < outage["until"]:
+                return outage
         recorded = self._by_key.get(key, [])
         reach = NEAR if '"MINUTE"' in key or "1MIN" in key else FAR
         first = bisect_left(recorded, (at - reach,))

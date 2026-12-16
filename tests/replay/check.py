@@ -1,10 +1,12 @@
 """Work out what every reading should show from the answers alone.
 
 This doesn't use any of the integration's code, so the integration can't confirm its
-own mistakes. It covers circuit power, mains voltage and energy totals.
+own mistakes. It covers circuit power, mains voltage, energy totals, and the
+plug, charger and current limit controls.
 """
 
 from collections.abc import Iterator
+from datetime import datetime
 import json
 from typing import Any
 
@@ -101,6 +103,7 @@ def broken_rules(polls: list[Poll], tolerated: int = 2) -> list[str]:
                 elif state != "unavailable":
                     problems.append(f"{where}: {state} after {missed[name]} missed")
     problems += _energy_problems(polls)
+    problems += _control_problems(polls, tolerated)
     return problems
 
 
@@ -130,3 +133,56 @@ def _totals_failed(poll: Poll) -> bool:
         and ("error" in event or event.get("status") != 200 or not event.get("answer"))
         for key, event in poll.served
     )
+
+
+def _reported(kind: str, data: Any) -> Iterator[tuple[str, str]]:
+    """Yield (control, state) as Emporia reported it."""
+    if kind == "command":
+        yield f"switch.emporia_vue.{data['deviceGid']}", "on" if data["outletOn"] else "off"
+        return
+    if kind == "stream":
+        data = data.get("data") or {}
+    for item in [*(data.get("outlets") or []), *(data.get("evses") or [])]:
+        gid = item.get("device_gid")
+        names = [f"switch.emporia_vue.{gid}"]
+        if "charger_status" in item:
+            names = [f"charger.emporia_vue.{gid}", f"emporia_vue.charger_current_{gid}"]
+        if item.get("connected") is False:
+            yield from ((name, "unavailable") for name in names)
+        elif "outlet_on" in item:
+            yield names[0], "on" if item["outlet_on"] else "off"
+        elif item.get("charging_rate") is not None and item.get("charger_status"):
+            yield names[1], str(float(item["charging_rate"]))
+            ending = item["charger_status"].rpartition("_")[2]
+            if ending in ("ON", "OFF", "CHARGING"):
+                yield names[0], "off" if ending == "OFF" else "on"
+
+
+def _control_problems(polls: list[Poll], tolerated: int) -> list[str]:
+    """A control shows what Emporia last reported, never what was asked for."""
+    problems = []
+    last: dict[str, str] = {}
+    missed = 0
+    for poll in polls:
+        if poll.restarted:
+            last.clear()
+            missed = 0
+        checks: dict[datetime, bool] = {}
+        for kind, data, time in poll.reports:
+            if poll.restarted and time < poll.at:
+                continue  # before the restart
+            if isinstance(data, dict):
+                last.update(_reported(kind, data))
+            if kind == "status":
+                # One check may ask more than once, at the same moment.
+                checks[time] = checks.get(time, False) or isinstance(data, dict)
+        for good in checks.values():
+            missed = 0 if good else missed + 1
+        pushed = any(kind == "stream" for kind, _, _ in poll.reports)
+        for name, reported in last.items():
+            state = poll.states.get(name)
+            expected = "unavailable" if missed > tolerated else reported
+            if state is None or state == expected or (pushed and state == reported):
+                continue
+            problems.append(f"{poll.at:%m-%d %H:%M} {name}: {state}, expected {expected}")
+    return problems
