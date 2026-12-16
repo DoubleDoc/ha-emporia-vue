@@ -120,6 +120,8 @@ TOLERATED_UPDATE_FAILURES = 2
 
 # Circuit power, mains voltage, charger details and excess solar, each counted alone.
 READINGS = ReadingTracker(lambda: TOLERATED_UPDATE_FAILURES)
+# Sensors that became unavailable (True) or came back (False) in the current poll.
+READING_CHANGES: dict[bool, list[str]] = {}
 USAGE_KEY = "usage:"
 VOLTAGE_KEY = "voltage:"
 CHARGER_KEY = "charger:"
@@ -177,7 +179,7 @@ async def async_refresh_channel_has_data(
     try:
         devices = await loop.run_in_executor(None, vue.get_devices_v1)
     except Exception as err:  # noqa: BLE001
-        _LOGGER.warning("Could not re-read Emporia channel status: %s", err)
+        _LOGGER.debug("Could not re-read Emporia channel status: %s", err)
         return
     reported: dict[tuple[int, str], bool] = {}
     for device in devices or []:
@@ -193,7 +195,7 @@ async def async_refresh_channel_has_data(
             if channel.has_data is False:
                 channel.has_data = True
                 CHANNELS_STARTED_REPORTING.add(key)
-                _LOGGER.info(
+                _LOGGER.debug(
                     "Emporia reports device %s channel %s has data; adding it",
                     gid,
                     channel.channel_num,
@@ -740,6 +742,7 @@ def keep_known_power_channels(
             for uid in registry_ids
             if uid.startswith(energy_prefix)
         )
+    kept: list[str] = []
     for device in device_info_map.values():
         for channel in device.channels or []:
             channel_key = f"{device.device_gid}-{channel.channel_num}"
@@ -755,12 +758,12 @@ def keep_known_power_channels(
             if not is_known or channel.has_data is not False:
                 continue
             channel.has_data = True
-            _LOGGER.info(
-                "Device %s channel %s has no data but had a sensor; keeping it "
-                "(unavailable until a reading arrives)",
-                device.device_gid,
-                channel.channel_num,
-            )
+            kept.append(channel_key)
+    if kept:
+        _LOGGER.info(
+            "Keeping sensors without data, unavailable until a reading arrives: %s",
+            ", ".join(kept),
+        )
 
 
 def async_prune_stale_devices(
@@ -2229,6 +2232,7 @@ async def update_sensors(vue: PyEmVue, scales: list[str]) -> dict:
             else:
                 raise UpdateFailed(f"No channels found during update for scale {scale}")
 
+        log_reading_changes()
         return data
     except Exception as err:
         _LOGGER.debug("Error communicating with Emporia API", exc_info=True)
@@ -2661,28 +2665,25 @@ def _record_reading(
     channel_num: str,
     what: str,
 ) -> bool:
-    """Record a reading and log when the sensor becomes unavailable or recovers."""
+    """Record a reading and note when its sensor becomes unavailable or recovers."""
     was_expired = READINGS.is_expired(key)
-    missed = READINGS.missed(key)
     good = READINGS.record(key, value, poll, answer_time)
-    if good and was_expired:
-        _LOGGER.info(
-            "Device %s channel %s is reporting %s again after %s polls without a reading",
-            gid,
-            channel_num,
-            what,
-            missed,
-        )
-    elif not was_expired and READINGS.is_expired(key):
-        _LOGGER.info(
-            "No %s reading from Emporia for device %s channel %s in %s polls; "
-            "its sensor is unavailable until a reading arrives",
-            what,
-            gid,
-            channel_num,
-            READINGS.missed(key),
-        )
+    expired = READINGS.is_expired(key)
+    has_sensor = what == "power" or channel_num in SPLIT_PHASE_MAINS_CHANNELS
+    if expired != was_expired and has_sensor:
+        READING_CHANGES.setdefault(expired, []).append(f"{gid} {channel_num} {what}")
     return good
+
+
+def log_reading_changes() -> None:
+    """Log the sensors that this poll made unavailable or brought back, in one line each."""
+    for expired, message in (
+        (True, "No reading from Emporia in %s polls; unavailable until one arrives (%s): %s"),
+        (False, "Reporting again after more than %s missed polls (%s): %s"),
+    ):
+        if changes := READING_CHANGES.pop(expired, None):
+            polls = TOLERATED_UPDATE_FAILURES + (1 if expired else 0)
+            _LOGGER.info(message, polls, len(changes), ", ".join(changes))
 
 
 def expire_minute_readings(poll: datetime) -> None:
@@ -2923,19 +2924,19 @@ def log_api_refresh(
     """Log each total the API refresh changes, before any debounce is applied."""
     if not _LOGGER.isEnabledFor(logging.DEBUG) or not updated_data:
         return
+    changes = []
     for identifier, updated in updated_data.items():
         new_usage = updated.get("usage") if updated else None
         existing = (existing_data or {}).get(identifier)
         old_usage = existing.get("usage") if existing else None
-        if new_usage == old_usage:
-            continue
+        if new_usage != old_usage:
+            changes.append(f"{identifier}: {old_usage} -> {new_usage}")
+    if changes:
         _LOGGER.debug(
-            "%s API refresh for %s: held %s, API %s, period start %s",
+            "%s API refresh changed %s totals: %s",
             scale_name.capitalize(),
-            identifier,
-            old_usage,
-            new_usage,
-            updated.get("reset") if updated else None,
+            len(changes),
+            ", ".join(changes),
         )
 
 
