@@ -60,7 +60,8 @@ logged at debug level only, and all switches go unavailable until the next good 
 
 Session energy, Session cost and Plug-in time come from Emporia's session data for the charger.
 Emporia clears that data when the vehicle is unplugged, so these sensors are "unknown" between
-sessions; that is expected.
+sessions; that is expected. "Unavailable" means the details could not be read for three polls in a
+row (see [missed-readings.md](missed-readings.md)).
 
 ## What Emporia decides and what the integration decides
 

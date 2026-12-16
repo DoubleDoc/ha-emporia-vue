@@ -90,7 +90,10 @@ async def async_setup_entry(
                     continue
                 if (
                     channel_data.get("channel_num") in SPLIT_PHASE_MAINS_CHANNELS
-                    and channel_data.get("voltage") is not None
+                    and (
+                        channel_data.get("voltage") is not None
+                        or channel_data.get("known_voltage")
+                    )
                 ):
                     registered_voltage_ids.add(identifier)
                     new_voltage_sensors.append(
@@ -330,8 +333,9 @@ class CurrentVuePowerSensor(
     def available(self) -> bool:
         """Minute power is unavailable while Emporia sends no reading for the channel.
 
-        Set after one grace minute (see count_minute_without_reading); the first
-        reading brings it back. Energy and other scales are not affected.
+        The last reading is kept for the tolerated number of polls first (see
+        ReadingTracker); the first new reading brings it back. Energy and other
+        scales are not affected.
         """
         if not super().available:
             return False
@@ -491,6 +495,14 @@ class CurrentVueVoltageSensor(
             if self._device.manufacturer_id
             else None,
         )
+
+    @property
+    def available(self) -> bool:
+        """Voltage is unavailable once Emporia has sent none for too many polls.
+
+        A leg that is in use always has a voltage, so there is no "unknown" state.
+        """
+        return super().available and self.native_value is not None
 
     @property
     def native_value(self) -> float | None:
@@ -764,7 +776,22 @@ class EmporiaChargerStatusSensor(EmporiaChargerSensorBase):
         return f"emporia_vue.charger_status_{self._device_gid}"
 
 
-class EmporiaChargerSessionEnergySensor(EmporiaChargerSensorBase):
+class EmporiaChargerDetailsSensor(EmporiaChargerSensorBase):
+    """Base for sensors read from the charger's session details.
+
+    Those come from their own request. "Unknown" means there is no charging session;
+    "unavailable" means the details could not be read.
+    """
+
+    @property
+    def available(self) -> bool:
+        """Return True unless the details have been missing for too many polls."""
+        return super().available and not getattr(
+            self._get_charger_data(), "details_unavailable", False
+        )
+
+
+class EmporiaChargerSessionEnergySensor(EmporiaChargerDetailsSensor):
     """Representation of an Emporia Charger session energy sensor."""
 
     def __init__(
@@ -804,7 +831,7 @@ class EmporiaChargerSessionEnergySensor(EmporiaChargerSensorBase):
         return f"sensor.emporia_vue.session_energy.{self._device_gid}"
 
 
-class EmporiaChargerCurrentSensor(EmporiaChargerSensorBase):
+class EmporiaChargerCurrentSensor(EmporiaChargerDetailsSensor):
     """Representation of an Emporia Charger real-time charging current sensor."""
 
     def __init__(
@@ -841,7 +868,7 @@ class EmporiaChargerCurrentSensor(EmporiaChargerSensorBase):
         return f"sensor.emporia_vue.charging_current.{self._device_gid}"
 
 
-class EmporiaChargerPowerSensor(EmporiaChargerSensorBase):
+class EmporiaChargerPowerSensor(EmporiaChargerDetailsSensor):
     """Representation of an Emporia Charger real-time charging power sensor."""
 
     def __init__(
@@ -878,7 +905,7 @@ class EmporiaChargerPowerSensor(EmporiaChargerSensorBase):
         return f"sensor.emporia_vue.charging_power.{self._device_gid}"
 
 
-class EmporiaChargerSessionCostSensor(EmporiaChargerSensorBase):
+class EmporiaChargerSessionCostSensor(EmporiaChargerDetailsSensor):
     """Representation of an Emporia Charger session cost sensor."""
 
     def __init__(
@@ -925,7 +952,7 @@ class EmporiaChargerSessionCostSensor(EmporiaChargerSensorBase):
         return f"sensor.emporia_vue.session_cost.{self._device_gid}"
 
 
-class EmporiaChargerPlugInTimeSensor(EmporiaChargerSensorBase):
+class EmporiaChargerPlugInTimeSensor(EmporiaChargerDetailsSensor):
     """Representation of an Emporia Charger vehicle plug-in timestamp sensor."""
 
     def __init__(

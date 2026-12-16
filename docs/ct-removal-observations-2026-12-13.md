@@ -168,8 +168,8 @@ about 5:23 PM (local time). Home Assistant history, once-a-minute updates:
   differed only while leg A was held.
 - The same leg-voltage loss appeared in earlier leg-A dropouts caused by a bad connection on that
   leg, so the signal means "this leg's data is lost", not specifically "clamp off".
-- Watching the leg's voltage sensor (for example a Home Assistant alert on `unknown` while the
-  other leg reports) detects it; the integration does not need a change for this.
+- Watching the leg's voltage sensor detects it (an alert on `unavailable` while the other leg
+  reports; it was `unknown` before 0.13.1-dd.102).
 
 Caveats: one test, one Vue 2. A Vue 3 with a mains clamp off has not been tested.
 
@@ -316,3 +316,7 @@ Changed in 0.13.1-dd.100:
   with the flag, after Emporia's flat fill. Voltage follows Emporia's data again and becomes
   "unknown" when Emporia stops sending it. The charger's own status and controls keep upstream's
   offline handling.
+
+Changed in 0.13.1-dd.102: the one-minute grace is gone. Power, voltage, charger details and excess
+solar all follow the rule in [missed-readings.md](missed-readings.md), and a mains leg without a
+voltage is "unavailable", never "unknown".

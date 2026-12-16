@@ -80,15 +80,15 @@ def _reset_globals():
     emporia.LAST_MINUTE_DATA.clear()
     emporia.LAST_DAY_DATA.clear()
     emporia.LAST_MONTH_DATA.clear()
-    emporia.MINUTES_WITHOUT_READING.clear()
-    emporia.SILENT_AT_START.clear()
+    emporia.READINGS.clear()
+    emporia.KNOWN_VOLTAGE_IDS.clear()
     yield
     emporia.DEVICE_INFORMATION.clear()
     emporia.LAST_MINUTE_DATA.clear()
     emporia.LAST_DAY_DATA.clear()
     emporia.LAST_MONTH_DATA.clear()
-    emporia.MINUTES_WITHOUT_READING.clear()
-    emporia.SILENT_AT_START.clear()
+    emporia.READINGS.clear()
+    emporia.KNOWN_VOLTAGE_IDS.clear()
 
 
 def _panel(gid: int = 1, *channel_nums: str) -> VueDevice:
@@ -450,25 +450,26 @@ async def _parse_port7(n: int, usage: float | None, include: bool = True) -> dic
 
 
 @pytest.mark.parametrize("include", [False, True], ids=["missing", "null"])
-async def test_no_reading_keeps_one_grace_minute_then_has_no_reading(include):
+async def test_no_reading_keeps_the_last_one_for_two_polls_then_has_no_reading(include):
     emporia.DEVICE_INFORMATION[1] = _panel(1, "1,2,3", "7")
     first = await _parse_port7(1, 0.025)
     assert first["usage"] == 0.025 and not first["no_reading"]
 
-    grace = await _parse_port7(2, None, include)
-    assert grace["usage"] == 0.025  # last reading kept for one minute
-    assert not grace["no_reading"]
-    assert grace["estimated"]  # not added to energy
+    for n in (2, 3):
+        kept = await _parse_port7(n, None, include)
+        assert kept["usage"] == 0.025  # last reading kept for two polls
+        assert not kept["no_reading"]
+        assert kept["estimated"]  # not added to energy
 
-    for n in (3, 4, 5):
+    for n in (4, 5):
         gone = await _parse_port7(n, None, include)
         assert gone["no_reading"] and gone["usage"] is None and gone["estimated"]
 
     back = await _parse_port7(6, 0.02)
     assert back["usage"] == 0.02 and not back["no_reading"]
-    assert "1-7-1MIN" not in emporia.MINUTES_WITHOUT_READING
+    assert emporia.READINGS.missed("usage:1-7-1MIN") == 0
 
-    # A later single miss gets the grace minute again.
+    # A later single miss starts counting again.
     again = await _parse_port7(7, None, include)
     assert again["usage"] == 0.02 and not again["no_reading"]
 
@@ -502,14 +503,14 @@ async def test_the_same_minute_parsed_twice_counts_once():
             _minute(2),
         )
         assert not data["1-7-1MIN"]["no_reading"]
-    assert emporia.MINUTES_WITHOUT_READING["1-7-1MIN"][0] == 1
+    assert emporia.READINGS.missed("usage:1-7-1MIN") == 1
 
 
 async def test_a_channel_that_never_reported_is_not_counted():
     emporia.DEVICE_INFORMATION[1] = _panel(1, "1,2,3", "7")
     for n in (1, 2, 3):
         assert await _parse_port7(n, None, include=False) is None
-    assert "1-7-1MIN" not in emporia.MINUTES_WITHOUT_READING
+    assert not emporia.READINGS.is_tracked("usage:1-7-1MIN")
 
 
 async def test_power_goes_unavailable_and_energy_stays_when_emporia_sends_no_reading(
@@ -554,15 +555,16 @@ async def test_power_goes_unavailable_and_energy_stays_when_emporia_sends_no_rea
         minute = hass.data[DOMAIN][entry.entry_id]["coordinator_1min"]
         day = hass.data[DOMAIN][entry.entry_id]["coordinator_day_sensor"]
 
-        # CT pulled: the port leaves the usage data. First minute: grace.
-        serve(silent, 1)
-        await minute.async_refresh()
-        await day.async_refresh()
-        await hass.async_block_till_done()
-        assert hass.states.get(power).state == "1500.0"
+        # CT pulled: the port leaves the usage data. The last power is kept twice.
+        for n in (1, 2):
+            serve(silent, n)
+            await minute.async_refresh()
+            await day.async_refresh()
+            await hass.async_block_till_done()
+            assert hass.states.get(power).state == "1500.0"
 
-        # Second minute without a reading: power unavailable, energy unchanged.
-        serve(silent, 2)
+        # Third poll without a reading: power unavailable, energy unchanged.
+        serve(silent, 3)
         await minute.async_refresh()
         await day.async_refresh()
         await hass.async_block_till_done()
@@ -570,7 +572,7 @@ async def test_power_goes_unavailable_and_energy_stays_when_emporia_sends_no_rea
         assert hass.states.get(energy).state == energy_before
 
         # CT back: power returns with the first reading.
-        serve(reporting, 3)
+        serve(reporting, 4)
         await minute.async_refresh()
         await hass.async_block_till_done()
         assert float(hass.states.get(power).state) == 1500.0
@@ -667,7 +669,7 @@ async def test_an_empty_port_with_no_power_sensor_still_gets_nothing(hass: HomeA
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done(wait_background_tasks=True)
     assert hass.states.get("sensor.empty_power_minute_average") is None
-    assert not emporia.SILENT_AT_START
+    assert not emporia.READINGS.is_tracked("usage:1-9-1MIN")
 
 
 async def test_energy_today_keeps_its_value_across_a_restart_while_emporia_has_none(
