@@ -28,6 +28,14 @@ sends one. The saved total belongs to the previous period. Without a restart it 
 The circuit's power sensor shows "unavailable" throughout.
 The replay checker still reports this case.
 
+**Known limitation:** when Home Assistant starts or the integration reloads, the first minute, day,
+month and status requests must all succeed. If any of them fails, none of the integration's sensors
+or controls start, even if the other requests work: all show "unavailable", energy totals included.
+Home Assistant keeps retrying by itself, and they all start at the first try where every request
+succeeds. For example, power readings stay unavailable after a restart while only the status request
+is failing. Once running, a failed request affects only its own sensors. The replay checker still
+reports this case.
+
 ## EV charger session energy, cost and plug-in time
 
 | What happened | Session energy, cost and plug-in time |
