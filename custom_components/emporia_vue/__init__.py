@@ -67,6 +67,7 @@ from .const import (
     SYNC_CIRCUIT_NAMES,
     VUE_DATA,
 )
+from .recorder import RECORDERS, async_get_recorder
 from .resilience import ReadingTracker, TolerantUpdateMethod, is_newer_sample
 
 apply_cognito_compat()
@@ -975,6 +976,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
         vue.auth.token_updater = _token_updater
 
+    recorder = await async_get_recorder(hass, entry.entry_id)
+    recorder.attach(vue)
+    recorder.set_reader(partial(read_startup_data, vue))
+
     try:
         devices: list[VueDevice] = await _async_discover_devices(vue, loop)
         _merge_discovered_devices(devices, DEVICE_GIDS, DEVICE_INFORMATION)
@@ -1331,7 +1336,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         stream_task = None
         if EmporiaStreamClient is not None and DEVICE_INFORMATION:
             try:
-                session = async_get_clientsession(hass)
+                session = recorder.watch_session(async_get_clientsession(hass))
                 has_connected_once = False
 
                 def _on_stream_connected() -> None:
@@ -1831,6 +1836,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         "site_map": site_map,
         "stream_client": stream_client,
         "stream_task": stream_task,
+        "recorder": recorder,
     }
 
     try:
@@ -2050,6 +2056,13 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     return unload_ok
 
 
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """End a recording when the integration is removed."""
+    recorder = hass.data.get(RECORDERS, {}).pop(entry.entry_id, None)
+    if recorder is not None:
+        await recorder.async_stop("the integration was removed")
+
+
 async def async_remove_config_entry_device(
     hass: HomeAssistant, entry: ConfigEntry, device_entry: dr.DeviceEntry
 ) -> bool:
@@ -2097,6 +2110,22 @@ async def async_remove_config_entry_device(
             )
 
     return True
+
+
+def read_startup_data(vue: PyEmVue) -> None:
+    """Read what is otherwise read only at startup or rarely, for a new recording."""
+    gids = [str(gid) for gid in DEVICE_INFORMATION]
+    for read in (
+        vue.get_devices_v1,
+        vue.get_devices,
+        vue.get_sites,
+        partial(fetch_device_usages, vue, gids, datetime.now(UTC), Scale.DAY.value),
+        partial(fetch_device_usages, vue, gids, datetime.now(UTC), Scale.MONTH.value),
+    ):
+        try:
+            read()
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("Could not read startup data for the recording: %s", err)
 
 
 def fetch_device_usages(

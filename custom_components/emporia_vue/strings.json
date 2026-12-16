@@ -120,6 +120,9 @@
       }
     },
     "switch": {
+      "recording": {
+        "name": "Record Emporia data"
+      },
       "excess_solar_load": {
         "name": "Excess solar {load}"
       }

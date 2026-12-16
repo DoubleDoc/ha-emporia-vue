@@ -28,6 +28,7 @@ from .charger_entity import (
     resolve_excess_solar_participation,
 )
 from .const import DOMAIN, VUE_DATA
+from .recorder import EmporiaRecorder
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
 
@@ -48,6 +49,12 @@ async def async_setup_entry(
     site_map: dict[int, str] = hass.data[DOMAIN][config_entry.entry_id].get(
         "site_map", {}
     )
+
+    recorder: EmporiaRecorder | None = hass.data[DOMAIN][config_entry.entry_id].get(
+        "recorder"
+    )
+    if recorder is not None:
+        async_add_entities([EmporiaRecordingSwitch(recorder, config_entry.entry_id)])
 
     if coordinator is None or coordinator.data is None:
         return
@@ -133,6 +140,54 @@ async def async_setup_entry(
                 )
 
     async_add_entities(switches)
+
+
+class EmporiaRecordingSwitch(SwitchEntity):
+    """Record what Emporia sends, for replay in tests. Off by default."""
+
+    _attr_should_poll = False
+    _attr_has_entity_name = True
+    _attr_translation_key = "recording"
+    _attr_icon = "mdi:record-rec"
+    _attr_entity_category = EntityCategory.CONFIG
+
+    def __init__(self, recorder: EmporiaRecorder, entry_id: str) -> None:
+        """Initialize the recording switch."""
+        self._recorder = recorder
+        self._attr_unique_id = f"switch.emporia_vue.recording.{entry_id}"
+
+    async def async_added_to_hass(self) -> None:
+        """Follow the recorder, which can also stop by itself."""
+        self.async_on_remove(self._recorder.add_listener(self.async_write_ha_state))
+
+    @property
+    def is_on(self) -> bool:
+        """Return whether a recording is running."""
+        return self._recorder.active
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Return the recording's file, size and end."""
+        recorder = self._recorder
+        return {
+            "file": str(recorder.path) if recorder.path else None,
+            "size_mb": round(recorder.size / 1e6, 2),
+            "started": recorder.started.isoformat() if recorder.started else None,
+            "stops": recorder.ends.isoformat()
+            if recorder.active and recorder.ends
+            else None,
+        }
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        """Start a recording."""
+        try:
+            await self._recorder.async_start()
+        except OSError as err:
+            raise HomeAssistantError(f"Could not start the recording: {err}") from err
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        """Stop the recording."""
+        await self._recorder.async_stop()
 
 
 class EmporiaOutletSwitch(EmporiaLocationEntityMixin, CoordinatorEntity, SwitchEntity):  # type: ignore
