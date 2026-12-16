@@ -22,6 +22,12 @@ failed calls followed by an answer without the circuit are three polls without a
 
 Energy totals are not blanked by a missing reading. A kept value is never added to them.
 
+**Known limitation:** if Emporia has no total for a circuit (its CT is out), Home Assistant restarts,
+and a new day or billing month then begins, that circuit's energy total shows "unknown" until Emporia
+sends one. The saved total belongs to the previous period. Without a restart it starts again at 0.
+The circuit's power sensor shows "unavailable" throughout.
+The replay checker still reports this case.
+
 ## EV charger session energy, cost and plug-in time
 
 | What happened | Session energy, cost and plug-in time |
