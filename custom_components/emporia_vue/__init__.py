@@ -101,11 +101,8 @@ INVERT_SOLAR: bool = True
 # Channels set up as has_data=False that have since appeared in usage data; the
 # device registry is re-synced for them after the update that found them.
 CHANNELS_STARTED_REPORTING: set[tuple[int, str]] = set()
-# Emporia's per-channel has_data flag is re-read this often while running, so the
-# power sensor of a CT that stops reporting (unplugged or loose) goes unavailable
-# once Emporia marks it has_data=False; its energy sensors are not affected. Emporia
-# changes the flag itself: about 2 min after a CT appears, about 1-2 h after one is
-# removed (observed).
+# Emporia's per-channel has_data flag is re-read this often while running, to pick up
+# circuits that start reporting. It is never used to decide that one has stopped.
 HAS_DATA_REFRESH_INTERVAL = timedelta(minutes=15)
 LAST_HAS_DATA_REFRESH: datetime | None = None
 # Minute identifiers of mains legs whose voltage sensor exists: kept without a voltage.
@@ -169,10 +166,9 @@ async def async_refresh_channel_has_data(
 ) -> None:
     """Pick up channels that Emporia now reports as having data.
 
-    Emporia sets has_data=True within about 30 seconds of a CT being plugged in, but
-    turns it off slowly and from older history, so it is used only to add channels,
-    never to judge that one has stopped (see the no-reading rule in
-    parse_flattened_usage_data). If the device list cannot be read, nothing changes.
+    Emporia turns has_data off slowly (an hour or more after a CT was removed in our
+    tests), so it is used only to add channels, never to judge that one has stopped.
+    If the device list cannot be read, nothing changes.
     """
     if not hasattr(vue, "get_devices_v1"):
         return
@@ -2326,10 +2322,9 @@ async def parse_flattened_usage_data(
                     scale == Scale.MONTH.value,
                 )
 
-            # A missing sample or usage: null is not the same as 0. Use the last
-            # numeric reading if we have one; otherwise skip the channel so we do
-            # not create a stuck 0.0 W entity (MainsFromGrid / MainsToGrid on a
-            # Vue without solar are present in the API with usage null).
+            # No reading (the channel is missing or its usage is null) keeps the last
+            # value; see ReadingTracker for how long. With no value to keep, the channel
+            # is skipped, so that it does not become a sensor stuck at 0.0 W.
             raw_usage = channel.usage if channel is not None else None
             channel_voltage: float | None = None
             if scale == Scale.MINUTE.value:
@@ -2351,13 +2346,11 @@ async def parse_flattened_usage_data(
             estimated: bool = raw_usage is None
             no_reading = False
             if raw_usage is None:
-                fixed_usage = handle_none_usage(scale, identifier)
+                fixed_usage = handle_none_usage(scale, identifier, reset_datetime)
                 if scale == Scale.MINUTE.value and READINGS.is_expired(
                     USAGE_KEY + identifier
                 ):
                     no_reading, fixed_usage = True, None
-                if no_reading:
-                    pass
                 elif fixed_usage is None:
                     # The split-phase mains legs never carry usage; they exist for
                     # their voltage, which comes from a separate request. Keep them
@@ -2376,7 +2369,7 @@ async def parse_flattened_usage_data(
                         and identifier not in KNOWN_VOLTAGE_IDS
                     ) or channel_num not in SPLIT_PHASE_MAINS_CHANNELS:
                         continue
-                else:
+                elif channel is not None:
                     _LOGGER.info(
                         "Got None usage for device %s channel %s scale %s and timestamp %s. "
                         "Instead using a value of %s",
@@ -2797,12 +2790,12 @@ def expire_status_readings(data: dict[str, Any], poll: datetime) -> None:
         data["excess_monitors"] = None
 
 
-def handle_none_usage(scale: str, identifier: str) -> float | None:
-    """Return the last numeric reading for this channel, or None if it never reported.
+def handle_none_usage(
+    scale: str, identifier: str, reset_datetime: datetime | None = None
+) -> float | None:
+    """Return the last reading for this channel, or None if it has never reported.
 
-    Used to be ``0`` when nothing had been seen, which created 0.0 W entities for
-    channels the API includes with ``usage: null`` (notably MainsFromGrid / MainsToGrid
-    on a Vue that has no solar).
+    A day or month total is kept only within its own period; a new one starts at 0.
     """
     previous_by_scale = {
         Scale.MINUTE.value: LAST_MINUTE_DATA,
@@ -2810,9 +2803,12 @@ def handle_none_usage(scale: str, identifier: str) -> float | None:
         Scale.MONTH.value: LAST_MONTH_DATA,
     }
     previous = previous_by_scale.get(scale, {}).get(identifier)
-    if previous is not None and previous.get("usage") is not None:
-        return previous["usage"]
-    return None
+    if previous is None or previous.get("usage") is None:
+        return None
+    previous_reset = previous.get("reset")
+    if reset_datetime and previous_reset and previous_reset < reset_datetime:
+        return 0
+    return previous["usage"]
 
 
 def apply_api_update_debounce(

@@ -509,6 +509,26 @@ async def test_midnight_during_failed_calls_resets_with_the_first_answer(house, 
     assert float(house.energy()) == pytest.approx(0.01)
 
 
+@pytest.mark.parametrize(
+    ("scale", "store"),
+    [("1MIN", "LAST_MINUTE_DATA"), ("1D", "LAST_DAY_DATA"), ("1MON", "LAST_MONTH_DATA")],
+)
+async def test_a_null_reading_keeps_the_last_value_at_every_scale(scale, store):
+    """The month total used to drop to 0."""
+    with patch.object(emporia, store, {f"1-5-{scale}": {"usage": 12.5}}):
+        assert emporia.handle_none_usage(scale, f"1-5-{scale}") == 12.5
+    assert emporia.handle_none_usage(scale, f"1-5-{scale}") is None
+
+
+@pytest.mark.parametrize("scale", ["1D", "1MON"])
+async def test_a_missing_total_is_not_carried_into_the_next_period(scale):
+    store = {"1D": "LAST_DAY_DATA", "1MON": "LAST_MONTH_DATA"}[scale]
+    before, after = NOW, NOW + timedelta(days=31)
+    with patch.object(emporia, store, {f"1-5-{scale}": {"usage": 12.5, "reset": before}}):
+        assert emporia.handle_none_usage(scale, f"1-5-{scale}", before) == 12.5
+        assert emporia.handle_none_usage(scale, f"1-5-{scale}", after) == 0
+
+
 async def test_a_kept_solar_reading_keeps_its_sign(house, limit):
     """The sign is fixed once; it used to flip each time a solar value was reused."""
     for device in house.cloud.devices:
