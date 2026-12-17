@@ -1,11 +1,12 @@
 """Run the real integration and Emporia library against a recording."""
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 import json
+from time import sleep
 from typing import Any
 from unittest.mock import patch
 from urllib.parse import parse_qsl
@@ -13,6 +14,7 @@ from urllib.parse import parse_qsl
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from pyemvue import PyEmVue
 from pyemvue.auth import Auth
 from pyemvue.stream import DeviceStatusDelta
@@ -41,6 +43,12 @@ def _dict(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+def _older_devices(devices: Any) -> Iterator[dict[str, Any]]:
+    for device in devices or []:
+        yield device
+        yield from _older_devices(device.get("devices"))
+
+
 @dataclass
 class Poll:
     """One minute of a replay: what was asked and answered, and the result."""
@@ -49,8 +57,11 @@ class Poll:
     served: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
     states: dict[str, str] = field(default_factory=dict)
     restarted: bool = False
+    # The older service's own number for a circuit -> its name in the new service.
+    older_names: dict[str, str] = field(default_factory=dict)
     # What Emporia reported about plugs and chargers, in order; None is a failed request.
-    reports: list[tuple[str, Any, datetime]] = field(default_factory=list)
+    # (kind, answer, when it was served, when it was recorded)
+    reports: list[tuple[str, Any, datetime, float]] = field(default_factory=list)
 
 
 class _ReplayAuth(Auth):
@@ -86,19 +97,34 @@ class _ReplayStream:
         self.on_connect = on_connect
         self.on_disconnect = on_disconnect
         self._queue: asyncio.Queue = asyncio.Queue()
+        self._waiting = 0
+        self._listening = False
         _ReplayStream.current = self
 
     async def listen(self) -> AsyncIterator[DeviceStatusDelta]:
+        self._listening = True
         while (event := await self._queue.get()) is not None:
             yield DeviceStatusDelta.from_json_dictionary(
                 event.get("type") or "DEVICE_STATUS", event.get("answer") or {}
             )
+            self._waiting -= 1  # asked for the next one, so this one is handled
+
+    async def handled(self) -> None:
+        """Wait until the integration has dealt with every message so far."""
+        # The test's clock stands still, so count short real pauses (10 s in all).
+        for _ in range(2000):
+            if not self._listening or self._waiting <= 0:
+                return
+            await asyncio.get_running_loop().run_in_executor(None, sleep, 0.005)
+        raise AssertionError("a live message was never handled")
 
     async def close(self) -> None:
+        self._listening = False
         self._queue.put_nowait(None)
 
     def deliver(self, event: dict[str, Any]) -> None:
         if event["kind"] == "message":
+            self._waiting += 1
             self._queue.put_nowait(event)
         elif event["kind"] == "connect" and self.on_connect:
             self.on_connect()
@@ -142,9 +168,13 @@ class Player:
         self._poll.served.append((key, event))
         usable = event.get("status") == 200 and isinstance(event.get("answer"), dict)
         if base.endswith("devices/status"):
-            self._poll.reports.append(("status", event["answer"] if usable else None, datetime.now(UTC)))
+            self._report("status", event["answer"] if usable else None, event)
         elif base == "devices/outlet" and usable:
-            self._poll.reports.append(("command", event["answer"], datetime.now(UTC)))
+            self._report("command", event["answer"], event)
+        elif base.endswith("evse/control") and method.upper() == "GET" and usable:
+            status = _dict(event["answer"].get("status")).get("charger_status")
+            gid = self._gids.get(query.get("device_id"))
+            self._report("details", {"gid": gid, "status": status}, event)
         if "slow" in event:
             self.freezer.tick(event["slow"])
         if "error" in event:
@@ -176,6 +206,14 @@ class Player:
             for e in self.events
             if e["e"] == "stream" or (e["e"] == "request" and e["method"] != "GET")
         ]
+        older_names = {
+            f"{channel['deviceGid']}-{channel['channelNum']}": channel["channelId"]
+            for event in self.events
+            if event["e"] == "request" and event["api"] == "legacy"
+            for device in _older_devices(_dict(event.get("answer")).get("devices"))
+            for channel in device.get("channels") or []
+            if channel.get("channelId")
+        }
         self._gids = {
             device.get("device_id"): device.get("device_gid")
             for event in self.events
@@ -194,13 +232,18 @@ class Player:
         ]
         polls = []
         for at in minutes:
-            if not polls or at - polls[-1] >= step / 2:
+            # A second try soon after a failed one belongs to the same poll.
+            if not polls or at - polls[-1] >= step * 0.75:
                 polls.append(at)
         now = polls[0]
 
         with ExitStack() as stack:
             stack.enter_context(patch.object(emporia, "async_login_vue", _login))
             stack.enter_context(patch.object(emporia, "PyEmVue", PyEmVue))
+            # The player decides when to poll; Home Assistant's timers would add more.
+            stack.enter_context(
+                patch.object(DataUpdateCoordinator, "_schedule_refresh", lambda _self: None)
+            )
             stack.enter_context(
                 patch.object(emporia, "EmporiaStreamClient", _ReplayStream)
             )
@@ -221,8 +264,10 @@ class Player:
                         await self._press(event)
                     elif _ReplayStream.current is not None:
                         if event["kind"] == "message":
-                            self._poll.reports.append(("stream", event.get("answer"), datetime.now(UTC)))
+                            self._report("stream", event.get("answer"), event)
+                            self.answers.live_at = event["at"]
                         _ReplayStream.current.deliver(event)
+                        await _ReplayStream.current.handled()
                     await self.hass.async_block_till_done()
                 restart = any(now < moment <= at for moment in restarts)
                 # A start that failed is tried again, as Home Assistant does.
@@ -230,6 +275,7 @@ class Player:
                 now = at
                 self.freezer.move_to(datetime.fromtimestamp(now, UTC))
                 self._poll.restarted = restart
+                self._poll.older_names = older_names
                 if restart:
                     await self._restart()
                 else:
@@ -240,6 +286,9 @@ class Player:
             await self.hass.config_entries.async_unload(self.entry.entry_id)
             await self.hass.async_block_till_done()
         return self.polls
+
+    def _report(self, kind: str, data: Any, event: dict[str, Any]) -> None:
+        self._poll.reports.append((kind, data, datetime.now(UTC), event.get("at", 0)))
 
     async def _press(self, event: dict[str, Any]) -> None:
         """Use the control in Home Assistant that sent this recorded command."""
@@ -287,6 +336,8 @@ class Player:
         emporia.LAST_DAY_UPDATE = None
         emporia.LAST_MONTH_UPDATE = None
         await self.hass.config_entries.async_setup(self.entry.entry_id)
+        # The player tries again at the next poll, not Home Assistant's timer.
+        self.entry.async_cancel_retry_setup()
         await self.hass.async_block_till_done()
 
     def _finish_poll(self) -> None:

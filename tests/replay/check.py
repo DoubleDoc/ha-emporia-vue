@@ -50,7 +50,13 @@ def _readings(poll: Poll, unit: str) -> tuple[str | None, dict[str, Any]]:
                 time, values = answer.get("instant"), found
         elif unit == "KILOWATT_HOURS" and asked.get("scale") == "1MIN" and not values:
             usages = answer.get("deviceListUsages") or {}
-            time, values = usages.get("instant"), dict(_channels(usages.get("devices")))
+            time = usages.get("instant")
+            values = {
+                f"{name.split('-')[0]}-{_number(poll.older_names[name])}"
+                if name in poll.older_names
+                else name: value
+                for name, value in _channels(usages.get("devices"))
+            }
     return time, values
 
 
@@ -140,6 +146,14 @@ def _reported(kind: str, data: Any) -> Iterator[tuple[str, str]]:
     if kind == "command":
         yield f"switch.emporia_vue.{data['deviceGid']}", "on" if data["outletOn"] else "off"
         return
+    if kind == "details":
+        names = (f"charger.emporia_vue.{data['gid']}", f"emporia_vue.charger_current_{data['gid']}")
+        ending = (data["status"] or "").rpartition("_")[2]
+        if ending == "OFFLINE":
+            yield from ((name, "unavailable") for name in names)
+        elif ending in ("ON", "OFF", "CHARGING"):
+            yield names[0], "off" if ending == "OFF" else "on"
+        return
     if kind == "stream":
         data = data.get("data") or {}
     for item in [*(data.get("outlets") or []), *(data.get("evses") or [])]:
@@ -162,23 +176,27 @@ def _control_problems(polls: list[Poll], tolerated: int) -> list[str]:
     """A control shows what Emporia last reported, never what was asked for."""
     problems = []
     last: dict[str, str] = {}
+    newest: dict[str, float] = {}
     missed = 0
     for poll in polls:
         if poll.restarted:
             last.clear()
             missed = 0
         checks: dict[datetime, bool] = {}
-        for kind, data, time in poll.reports:
+        for kind, data, time, recorded in poll.reports:
             if poll.restarted and time < poll.at:
                 continue  # before the restart
             if isinstance(data, dict):
-                last.update(_reported(kind, data))
+                for name, state in _reported(kind, data):
+                    # Answers are served at the nearest time; the newest one counts.
+                    if recorded >= newest.get(name, 0):
+                        newest[name], last[name] = recorded, state
             if kind == "status":
                 # One check may ask more than once, at the same moment.
                 checks[time] = checks.get(time, False) or isinstance(data, dict)
         for good in checks.values():
             missed = 0 if good else missed + 1
-        pushed = any(kind == "stream" for kind, _, _ in poll.reports)
+        pushed = any(kind == "stream" for kind, *_ in poll.reports)
         for name, reported in last.items():
             state = poll.states.get(name)
             expected = "unavailable" if missed > tolerated else reported

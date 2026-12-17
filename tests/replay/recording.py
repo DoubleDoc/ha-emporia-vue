@@ -68,6 +68,8 @@ class Answers:
                 insort(self._by_key.setdefault(key, []), (event["at"], number, event))
         self._outages = [event for event in events if event["e"] == "outage"]
         self.missing: list[str] = []
+        # When the last live message was recorded: no older status is served after it.
+        self.live_at = 0.0
 
     def find(self, key: str, at: float) -> dict[str, Any]:
         """Return the closest answer not served yet; never an unrelated one."""
@@ -76,14 +78,43 @@ class Answers:
                 return outage
         recorded = self._by_key.get(key, [])
         reach = NEAR if '"MINUTE"' in key or "1MIN" in key else FAR
+        if '"customers/devices"' in key or '"customers/sites"' in key:
+            reach = float("inf")  # rarely asked, and the answer rarely changes
         first = bisect_left(recorded, (at - reach,))
         last = bisect_left(recorded, (at + reach,))
-        near = sorted(recorded[first:last], key=lambda item: abs(item[0] - at))
+        near = sorted(
+            (
+                item
+                for item in recorded[first:last]
+                # A fabricated failure ends when it was meant to.
+                if "during" not in item[2] or item[2]["during"][0] <= at < item[2]["during"][1]
+            ),
+            key=lambda item: abs(item[0] - at),
+        )
+        if "devices/status" in key or "evse/control" in key:
+            near = [item for item in near if item[0] >= self.live_at] or near
+        if reach != NEAR and near:
+            # Anything but a minute reading may be asked more often than it was when
+            # recorded. Skip an answer already served only for one from the same moment.
+            closest = abs(near[0][0] - at)
+            near = [item for item in near if abs(item[0] - at) <= closest + 5]
         for _, number, event in near:
             if number not in self._used:
                 self._used.add(number)
                 return event
-        if near and (reach == FAR or near[0][2].get("fabricated")):
+        if near and (reach != NEAR or near[0][2].get("fabricated")):
             return near[0][2]
+        place = bisect_left(recorded, (at,))
+        # A call that failed first delayed the ones after it.
+        for moment, number, event in recorded[place : place + 1]:
+            if moment - at < 3 * NEAR and number not in self._used:
+                self._used.add(number)
+                return event
+        # Polls take longer during an outage, so fewer were recorded than are asked now.
+        around = recorded[max(place - 1, 0) : place + 1]
+        if len(around) == 2 and all(
+            "error" in item[2] and abs(item[0] - at) < FAR for item in around
+        ):
+            return around[0][2]
         self.missing.append(f"{datetime.fromtimestamp(at).isoformat()} {key}")
         raise NoRecordedAnswer(key)

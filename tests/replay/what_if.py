@@ -148,6 +148,7 @@ def fabricate(
                 or (kind == "details_fail" and path.endswith("evse/control"))
             ):
                 _fail(event)
+                event["during"] = [first, last]
             elif (power and kind == "power_empty") or (volts and kind == "voltage_empty"):
                 if "answer" in event:
                     event["answer"] = ""

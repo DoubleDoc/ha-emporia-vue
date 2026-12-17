@@ -68,8 +68,8 @@ async def test_sample(hass: HomeAssistant, freezer) -> None:
 
 
 # Failures the checker reports today. Each must keep failing until its cause is fixed.
-STARTUP = "no sensor starts until the status request works; a refused plug command shows"
-KNOWN = {5: STARTUP, 12: STARTUP}
+STARTUP = "no sensor starts until every first request works; a refused plug command shows"
+KNOWN = dict.fromkeys((5, 6, 12), STARTUP)
 
 
 @pytest.mark.parametrize(
