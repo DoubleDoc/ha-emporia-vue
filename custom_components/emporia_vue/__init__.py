@@ -2129,7 +2129,8 @@ async def parse_flattened_usage_data(
                 )
 
             # No reading (the channel is missing or its usage is null) keeps the last
-            # value; see ReadingTracker for how long.
+            # value; see ReadingTracker for how long. With no value to keep, the channel
+            # is skipped, so that it does not become a sensor stuck at 0.0 W.
             raw_usage = channel.usage if channel is not None else None
             channel_voltage: float | None = None
             if scale == Scale.MINUTE.value:
@@ -2157,6 +2158,13 @@ async def parse_flattened_usage_data(
                     USAGE_KEY + identifier
                 ):
                     no_reading, fixed_usage = True, None
+                elif fixed_usage is None:
+                    # The split-phase mains legs carry only voltage, never usage.
+                    if (
+                        channel_voltage is None
+                        or channel_num not in SPLIT_PHASE_MAINS_CHANNELS
+                    ):
+                        continue
                 elif channel is not None:
                     _LOGGER.info(
                         "Got None usage for device %s channel %s scale %s and timestamp %s. "
@@ -2196,6 +2204,9 @@ async def parse_flattened_usage_data(
         )
         channels_were_added = False
         for channel in unused_data.values():
+            if channel.usage is None:
+                # Never reported: do not invent a device channel (or an entity).
+                continue
             channels_were_added |= await handle_special_channels_for_device(channel)
             # we'll also need to register these entities I think. They might show up
             # automatically on the first run When we're done handling the unused data
@@ -2595,10 +2606,10 @@ def expire_status_readings(data: dict[str, Any], poll: datetime) -> None:
 
 def handle_none_usage(
     scale: str, identifier: str, reset_datetime: datetime | None = None
-) -> float:
-    """Handle the case of the usage being None by using the previous value or zero.
+) -> float | None:
+    """Return the last reading for this channel, or None if it has never reported.
 
-    A day or month total is kept only within its own period.
+    A day or month total is kept only within its own period; a new one starts at 0.
     """
     previous_by_scale = {
         Scale.MINUTE.value: LAST_MINUTE_DATA,
@@ -2607,7 +2618,7 @@ def handle_none_usage(
     }
     previous = previous_by_scale.get(scale, {}).get(identifier)
     if previous is None or previous.get("usage") is None:
-        return 0
+        return None
     previous_reset = previous.get("reset")
     if reset_datetime and previous_reset and previous_reset < reset_datetime:
         return 0
