@@ -1,6 +1,7 @@
 """Reading and writing recordings, and matching requests to recorded answers."""
 
-from bisect import bisect_left, insort
+import copy
+from bisect import bisect_left, bisect_right, insort
 from datetime import datetime
 import gzip
 import json
@@ -67,9 +68,34 @@ class Answers:
                 )
                 insort(self._by_key.setdefault(key, []), (event["at"], number, event))
         self._outages = [event for event in events if event["e"] == "outage"]
+        messages = [
+            event for event in events if event["e"] == "stream" and event.get("kind") == "message"
+        ]
+        self._live = sorted(event["at"] for event in messages)
+        self._messages = sorted(messages, key=lambda event: event["at"])
         self.missing: list[str] = []
         # When the last live message was recorded: no older status is served after it.
         self.live_at = 0.0
+
+    def _with_live_changes(self, event: dict[str, Any], moment: float) -> dict[str, Any]:
+        """A status answer with each device replaced as later live messages reported it."""
+        if event.get("status") != 200 or not isinstance(event.get("answer"), dict):
+            return event
+        answer = copy.deepcopy(event["answer"])
+        for message in self._messages:
+            if not moment < message["at"] <= self.live_at:
+                continue
+            data = (message.get("answer") or {}).get("data") or {}
+            for group, items in data.items():
+                if not isinstance(items, list) or not isinstance(answer.get(group), list):
+                    continue
+                for item in items:
+                    gid = item.get("device_gid") if isinstance(item, dict) else None
+                    answer[group] = [
+                        item if isinstance(old, dict) and old.get("device_gid") == gid else old
+                        for old in answer[group]
+                    ]
+        return {**event, "answer": answer, "patched": True}
 
     def find(self, key: str, at: float) -> dict[str, Any]:
         """Return the closest answer not served yet; never an unrelated one."""
@@ -91,8 +117,21 @@ class Answers:
             ),
             key=lambda item: abs(item[0] - at),
         )
-        if "devices/status" in key or "evse/control" in key:
-            near = [item for item in near if item[0] >= self.live_at] or near
+        state = "devices/status" in key or "evse/control" in key
+        if state:
+            # A device's state comes from between the last live message played and
+            # the next one: an answer from after the next message would show its
+            # change early (a burst of messages, 2026-12-19).
+            upcoming = self._live[bisect_right(self._live, max(self.live_at, at)) :]
+            ahead = upcoming[0] if upcoming else float("inf")
+            near = [item for item in near if item[0] < ahead]
+            current = [item for item in near if item[0] >= self.live_at]
+            if not current and near and "devices/status" in key:
+                # Not asked for between those messages when recorded: the newest
+                # earlier answer, changed by the live messages played since it.
+                moment, number, event = max(near, key=lambda item: item[0])
+                return self._with_live_changes(event, moment)
+            near = current or near
         if reach != NEAR and near:
             # Anything but a minute reading may be asked more often than it was when
             # recorded. Skip an answer already served only for one from the same moment.
@@ -107,7 +146,9 @@ class Answers:
         place = bisect_left(recorded, (at,))
         # A call that failed first delayed the ones after it.
         for moment, number, event in recorded[place : place + 1]:
-            if moment - at < 3 * NEAR and number not in self._used:
+            if moment - at < 3 * NEAR and number not in self._used and (
+                not state or moment < ahead
+            ):
                 self._used.add(number)
                 return event
         # Polls take longer during an outage, so fewer were recorded than are asked now.

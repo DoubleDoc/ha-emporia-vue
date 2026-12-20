@@ -167,5 +167,11 @@ async def test_recording(hass: HomeAssistant, freezer, path: Path) -> None:
 @pytest.mark.parametrize("seed", range(WHAT_IFS))
 @pytest.mark.parametrize("path", RECORDINGS, ids=lambda path: path.name.split(".")[0])
 async def test_what_if(hass: HomeAssistant, freezer, path: Path, seed: int) -> None:
-    events, log = fabricate(load(path), seed)
+    events = load(path)
+    count = 20
+    if os.environ.get("EMPORIA_WHAT_IFS_PER_HOUR"):
+        # Short clips get as many failures per hour as a long recording would, not 20.
+        hours = (events[-1]["at"] - events[0]["at"]) / 3600
+        count = max(1, round(hours * float(os.environ["EMPORIA_WHAT_IFS_PER_HOUR"])))
+    events, log = fabricate(events, seed, count=count)
     await _check(hass, freezer, events, f"{path.name.split('.')[0]}_{seed}", log)
