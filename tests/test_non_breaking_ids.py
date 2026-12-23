@@ -6,6 +6,8 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 from homeassistant.core import HomeAssistant
+import pytest
+from homeassistant.helpers.update_coordinator import UpdateFailed
 from pyemvue import PyEmVue
 from pyemvue.device import ChargerDevice, OutletDevice, VueDevice, VueDeviceChannel
 from pyemvue.enums import Scale
@@ -117,26 +119,41 @@ async def test_identifier_and_unique_id_equivalence(hass: HomeAssistant) -> None
                 )
 
 
-async def test_v1_discovery_falls_back_on_exception_and_empty_list(
+async def test_v1_discovery_failure_is_raised_not_replaced_by_legacy(
     hass: HomeAssistant,
 ) -> None:
-    """Ensure get_devices_v1 runtime errors or empty results fall back to get_devices."""
+    """A failed get_devices_v1 is raised (setup retries); legacy is never asked.
+
+    The legacy device list has no mains leg channels and numbers merged circuits
+    97/98, so sensors set up from it would lose the leg voltages.
+    """
     legacy_dev = VueDevice(gid=2001)
     loop = asyncio.get_running_loop()
 
     vue_err = MagicMock()
     vue_err.get_devices_v1.side_effect = RuntimeError("v1 temporary error")
     vue_err.get_devices.return_value = [legacy_dev]
-    result_err = await _async_discover_devices(vue_err, loop)
-    assert result_err == [legacy_dev]
-    vue_err.get_devices.assert_called_once()
+    with pytest.raises(UpdateFailed, match="v1 temporary error"):
+        await _async_discover_devices(vue_err, loop)
+    vue_err.get_devices.assert_not_called()
+
+
+async def test_legacy_discovery_used_when_v1_is_empty_or_missing(
+    hass: HomeAssistant,
+) -> None:
+    """An empty v1 list, or a library without v1 discovery, still uses get_devices."""
+    legacy_dev = VueDevice(gid=2001)
+    loop = asyncio.get_running_loop()
 
     vue_empty = MagicMock()
     vue_empty.get_devices_v1.return_value = []
     vue_empty.get_devices.return_value = [legacy_dev]
-    result_empty = await _async_discover_devices(vue_empty, loop)
-    assert result_empty == [legacy_dev]
+    assert await _async_discover_devices(vue_empty, loop) == [legacy_dev]
     vue_empty.get_devices.assert_called_once()
+
+    vue_old = MagicMock(spec=["get_devices"])
+    vue_old.get_devices.return_value = [legacy_dev]
+    assert await _async_discover_devices(vue_old, loop) == [legacy_dev]
 
 
 def test_duplicate_device_gid_merge_deduplicates_channels_and_preserves_devices() -> (

@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ConfigEntryNotReady
 from pyemvue.device import (
     ChargerDevice,
     EnergyMonitorExcessGeneration,
@@ -314,5 +315,46 @@ async def test_excess_solar_held_when_the_monitor_list_fails(
         await coord.async_refresh()
         assert coord.data["excess_monitors"] is None
         assert coord.data["excess_solar_by_device_id"] == {}
+    finally:
+        await _teardown(entry)
+
+
+async def test_setup_retries_when_the_v1_device_list_fails(
+    hass: HomeAssistant, status_setup
+) -> None:
+    """A failed v1 device list fails setup; the legacy list is not used instead.
+
+    The legacy list has no mains leg channels and numbers merged circuits 97/98, so
+    setting up from it would leave the leg voltage sensors without readings and file
+    merged circuits under the wrong IDs until the next restart.
+    """
+    vue, _ = status_setup
+    evse, monitor = vue.get_devices_v1.return_value
+    monitor.channels = [
+        _channel(1001, "1,2,3", "Mains"),
+        _channel(1001, "Mains_A", "Mains_A"),
+        _channel(1001, "Mains_B", "Mains_B"),
+        _channel(1001, "5", "Branch_5"),
+        _channel(1001, "Merged_100", "Merged_100", "HVAC Downstairs"),
+    ]
+    legacy = VueDevice(gid=1001, modelNum="VUE003")
+    legacy.channels = [
+        _channel(1001, "1,2,3", "Mains"),
+        _channel(1001, "5", "Branch_5"),
+        _channel(1001, "97", "Merged_100", "HVAC Downstairs"),
+    ]
+    vue.get_devices.return_value = [legacy]
+    vue.get_devices_v1.side_effect = [RuntimeError("Read timed out"), [evse, monitor]]
+
+    with pytest.raises(ConfigEntryNotReady, match="device list failed"):
+        await _setup(hass, vue)
+    assert 1001 not in ev.DEVICE_INFORMATION
+
+    # Home Assistant's next try, with the v1 list answering.
+    entry = await _setup(hass, vue)
+    try:
+        nums = {channel.channel_num for channel in ev.DEVICE_INFORMATION[1001].channels}
+        assert {"Mains_A", "Mains_B", "Merged_100"} <= nums
+        assert "97" not in nums
     finally:
         await _teardown(entry)

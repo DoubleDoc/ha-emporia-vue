@@ -145,17 +145,18 @@ def redact_config_data(data: Mapping[str, Any]) -> dict[str, Any]:
 async def _async_discover_devices(
     vue: PyEmVue, loop: asyncio.AbstractEventLoop
 ) -> list[VueDevice]:
-    """Discover Emporia devices via V1 endpoint with runtime fallback to legacy."""
+    """Discover Emporia devices via the V1 endpoint, or legacy where V1 has none.
+
+    A failed V1 request is raised, so setup is retried: the legacy device list has no
+    mains leg channels and numbers merged circuits differently, so sensors set up from
+    it would lose the leg voltages and get the wrong IDs until the next restart.
+    """
     devices: list[VueDevice] = []
     if hasattr(vue, "get_devices_v1"):
         try:
             devices = await loop.run_in_executor(None, vue.get_devices_v1)
-        except Exception as err:  # noqa: BLE001
-            _LOGGER.warning(
-                "V1 device discovery failed, falling back to legacy get_devices: %s",
-                err,
-            )
-            devices = []
+        except Exception as err:
+            raise UpdateFailed(f"Emporia device list failed: {err}") from err
     if not devices:
         devices = await loop.run_in_executor(None, vue.get_devices)
     return devices
