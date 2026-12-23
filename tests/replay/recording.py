@@ -55,6 +55,10 @@ class NoRecordedAnswer(Exception):
     """The integration asked something the recording can't answer."""
 
 
+def _failed(event: dict[str, Any]) -> bool:
+    return "error" in event or event.get("status") != 200
+
+
 class Answers:
     """Serves each request the answer recorded for it at that time."""
 
@@ -141,6 +145,12 @@ class Answers:
             if number not in self._used:
                 self._used.add(number)
                 return event
+        if reach == float("inf") and near and _failed(near[0][2]):
+            # The device and site lists were recorded only now and then: a failure
+            # stands for the one request that failed, not for every later try.
+            good = [item for item in recorded if not _failed(item[2])]
+            if good:
+                return min(good, key=lambda item: abs(item[0] - at))[2]
         if near and (reach != NEAR or near[0][2].get("fabricated")):
             return near[0][2]
         place = bisect_left(recorded, (at,))
