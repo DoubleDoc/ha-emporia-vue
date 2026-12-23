@@ -474,6 +474,22 @@ async def test_losing_and_regaining_everything_logs_one_line_each(house, limit, 
     assert len(lost) == len(back) == 1
 
 
+@pytest.mark.parametrize("failure", FAILURES)
+async def test_every_failure_logs_the_loss_and_the_return(house, limit, failure, caplog):
+    """A sensor that goes unavailable is logged going and coming back, whatever the cause."""
+    bad_answer, _lost = FAILURES[failure]
+    caplog.set_level("INFO")
+    await house.start()
+    for _ in range(limit + 1):
+        await house.poll(bad_answer)
+    await house.poll(answer())
+    lines = [record.getMessage() for record in caplog.records]
+    lost = [line for line in lines if line.startswith("No reading from Emporia")]
+    back = [line for line in lines if line.startswith("Reporting again")]
+    assert len(lost) == len(back) == 1
+    assert lost[0].split(": ", 1)[1] == back[0].split(": ", 1)[1]
+
+
 @pytest.mark.parametrize(
     ("scale", "store"),
     [("1MIN", "LAST_MINUTE_DATA"), ("1D", "LAST_DAY_DATA"), ("1MON", "LAST_MONTH_DATA")],
