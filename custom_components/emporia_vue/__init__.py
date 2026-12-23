@@ -2661,11 +2661,18 @@ def _record_reading(
     """Record a reading and note when its sensor becomes unavailable or recovers."""
     was_expired = READINGS.is_expired(key)
     good = READINGS.record(key, value, poll, answer_time)
+    _note_reading_change(key, was_expired, gid, channel_num, what)
+    return good
+
+
+def _note_reading_change(
+    key: str, was_expired: bool, gid: int, channel_num: str, what: str
+) -> None:
+    """Note a sensor that has just become unavailable or recovered, for the log."""
     expired = READINGS.is_expired(key)
     has_sensor = what == "power" or channel_num in SPLIT_PHASE_MAINS_CHANNELS
     if expired != was_expired and has_sensor:
         READING_CHANGES.setdefault(expired, []).append(f"{gid} {channel_num} {what}")
-    return good
 
 
 def log_reading_changes() -> None:
@@ -2685,13 +2692,28 @@ def expire_minute_readings(poll: datetime) -> None:
     The last data is kept while the failure is tolerated, so a channel that had
     already missed polls for another reason can run out before the request does.
     """
+    readings = (USAGE_KEY, "power"), (VOLTAGE_KEY, "voltage")
+    was_expired = {
+        (prefix, identifier): READINGS.is_expired(prefix + identifier)
+        for identifier in LAST_MINUTE_DATA
+        for prefix, _ in readings
+    }
     READINGS.miss_all(poll, USAGE_KEY)
     READINGS.miss_all(poll, VOLTAGE_KEY)
     for identifier, channel_data in LAST_MINUTE_DATA.items():
+        for prefix, what in readings:
+            _note_reading_change(
+                prefix + identifier,
+                was_expired[(prefix, identifier)],
+                channel_data["device_gid"],
+                channel_data["channel_num"],
+                what,
+            )
         if READINGS.is_expired(USAGE_KEY + identifier):
             channel_data.update(usage=None, no_reading=True, estimated=True)
         if READINGS.is_expired(VOLTAGE_KEY + identifier):
             channel_data["voltage"] = None
+    log_reading_changes()
 
 
 async def async_fetch_excess_solar(
